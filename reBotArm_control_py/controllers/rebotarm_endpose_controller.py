@@ -47,14 +47,16 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 
+from .cartesian_damping import compute_cartesian_damping_torque
 from ..dynamics import compute_generalized_gravity
 from ..kinematics import (
     compute_fk,
     pos_rot_to_se3,
+    get_arm_joint_count,
     get_end_effector_frame_id,
     load_robot_model,
     pad_q_for_model,
@@ -82,7 +84,18 @@ class RebotArmEndPose:
         profile: TrajProfile = TrajProfile.MIN_JERK,
         arm_control_mode: str | None = None,
         use_gravity_ff: bool = True,
+        *,
+        cartesian_damping: Sequence[float] | None = None,
+        cartesian_damping_torque_limit: float | None = None,
     ) -> None:
+        """Configure optional Cartesian damping in MIT mode.
+
+        Set six nonnegative gains ordered (x, y, z, rx, ry, rz), expressed
+        about the tool origin along base-aligned axes. Translational gains are
+        in N·s/m and rotational gains in N·m·s/rad. All-zero gains disable it.
+        When enabled, supply a positive torque limit in N·m for the damping
+        contribution on each joint.
+        """
         if arm_control_mode is None:
             arm_control_mode = rebotarm.arm_control_mode
         if arm_control_mode not in ("mit", "posvel"):
@@ -99,9 +112,36 @@ class RebotArmEndPose:
 
         self._n = self._arm_group.num_joints
         self._dt = dt
-        self._model = load_robot_model()
-        self._end_frame_id = get_end_effector_frame_id(self._model)
+        self._model = load_robot_model(rebotarm.urdf_path)
+        self._end_frame_id = (
+            get_end_effector_frame_id(self._model)
+            if rebotarm.end_effector_frame is None
+            else self._model.getFrameId(rebotarm.end_effector_frame)
+        )
         self._data = self._model.createData()
+        self._control_data = self._model.createData()
+        self._cartesian_damping: np.ndarray | None = None
+        self._damping_sample: tuple[float, np.ndarray] | None = None
+        if cartesian_damping is not None:
+            gains = np.asarray(cartesian_damping, dtype=np.float64)
+            if gains.shape != (6,) or not np.all(np.isfinite(gains)) or np.any(gains < 0):
+                raise ValueError("cartesian_damping requires six finite, nonnegative gains")
+            if np.any(gains):
+                if arm_control_mode != "mit":
+                    raise ValueError("cartesian_damping requires MIT mode")
+                if (
+                    cartesian_damping_torque_limit is None
+                    or not np.isfinite(cartesian_damping_torque_limit)
+                    or cartesian_damping_torque_limit <= 0
+                ):
+                    raise ValueError("cartesian_damping requires a positive, finite torque limit")
+                if (
+                    get_arm_joint_count(self._model, self._end_frame_id) != self._n
+                    or list(self._model.names)[1 : self._n + 1] != self._arm_group.joint_names
+                ):
+                    raise ValueError("cartesian_damping requires the arm group to match the URDF joint order")
+                self._cartesian_damping = gains.copy()
+                self._cartesian_damping_torque_limit = float(cartesian_damping_torque_limit)
 
         self._traj_params = TrajPlanParams(dt=dt, profile=profile)
         self._ik_solver_params = TrajIKParams(
@@ -113,7 +153,7 @@ class RebotArmEndPose:
 
         self._q_target: np.ndarray = np.zeros(self._n)
         self._qd_target: np.ndarray = np.zeros(self._n)
-        self._gripper_target: float = 0.0
+        self._gripper_target: float | None = None
         self._running = False
 
         self._traj: list[np.ndarray] = []
@@ -127,28 +167,48 @@ class RebotArmEndPose:
     # ── 生命周期 ───────────────────────────────────────────────────────────
 
     def start(self) -> None:
+        if self._running or self.rebotarm.control_loop_active:
+            raise RuntimeError("控制循环已在运行")
         self.rebotarm.connect()
-        if self._arm_group:
+        requested_gripper_target = self._gripper_target
+        try:
             if self._arm_control_mode == "mit":
-                self._arm_group.mode_mit(
+                configured = self._arm_group.mode_mit(
                     kp=self._arm_group._mit_kp,
                     kd=self._arm_group._mit_kd,
                 )
             else:
-                self._arm_group.mode_pos_vel()
-            self._arm_group.enable()
-        if self._has_gripper:
-            self._gripper_group.mode_mit()
-            self._gripper_group.enable()
-        self.rebotarm.start_control_loop(self._loop_cb)
+                configured = self._arm_group.mode_pos_vel()
+            if not configured or (self._has_gripper and not self._gripper_group.mode_mit()):
+                raise RuntimeError("切换电机控制模式失败")
+            self._arm_group.read_hold_positions()
+            self._arm_group.enable(strict=True)
+            if self._has_gripper:
+                self._gripper_group.enable(strict=True)
+                if self._gripper_target is None:
+                    self._gripper_target = float(self._gripper_group.read_hold_positions()[0])
+            self._q_target = self._arm_group.read_hold_positions()
+            self._qd_target.fill(0)
+            self._damping_sample = None
+            self.rebotarm.start_control_loop(self._loop_cb)
+        except BaseException:
+            self._gripper_target = requested_gripper_target
+            self.rebotarm.disconnect()
+            raise
         self._running = True
 
     def end(self) -> None:
         if not self._running:
             return
-        self.safe_home()
-        self.rebotarm.disconnect()
-        self._running = False
+        self._stop_send.set()
+        if self._send_thread is not None:
+            self._send_thread.join()
+        try:
+            self.safe_home()
+        finally:
+            self.rebotarm.disconnect()
+            self._gripper_target = None
+            self._running = False
 
     def __enter__(self) -> "RebotArmEndPose":
         return self
@@ -288,8 +348,9 @@ class RebotArmEndPose:
         q_end = ik_result.q
         q_end_padded = pad_q_for_model(self._model, q_end, self._n)
 
-        T_start = compute_fk(self._model, q_start)[2]
-        T_end = compute_fk(self._model, q_end_padded)[2]
+        frame_name = self._model.frames[self._end_frame_id].name
+        T_start = compute_fk(self._model, q_start, frame_name=frame_name)[2]
+        T_end = compute_fk(self._model, q_end_padded, frame_name=frame_name)[2]
 
         if duration <= 0:
             dist = float(np.linalg.norm(T_target.translation() - T_start.translation()))
@@ -330,13 +391,32 @@ class RebotArmEndPose:
         if self._arm_group:
             if self._arm_control_mode == "mit":
                 tau_ff = np.zeros(self._n)
+                q_now = None
+                qd = None
+                if self._cartesian_damping is not None:
+                    positions = self._arm_group.get_feedback_positions()
+                    previous = self._damping_sample
+                    self._damping_sample = None
+                    if positions is not None and np.all(np.isfinite(positions)):
+                        now = time.monotonic()
+                        self._damping_sample = (now, positions)
+                        q_now = pad_q_for_model(self._model, positions, self._n)
+                        if previous is not None and now > previous[0]:
+                            qd = (positions - previous[1]) / (now - previous[0])
                 if self._use_gravity_ff:
-                    q_now = self._arm_group.get_positions(request_feedback=False)
-                    q_now = pad_q_for_model(self._model, q_now, self._n)
-                    tau_ff = compute_generalized_gravity(self._model, q_now, self._data)[: self._n]
-                    # tau_ff[1] *= 1.55  # joint2 额外补偿
-                    # tau_ff[2] *= 1.55  # joint3 额外补偿
-                    
+                    if q_now is None:
+                        positions = self._arm_group.get_positions(request_feedback=False)
+                        q_now = pad_q_for_model(self._model, positions, self._n)
+                    if np.all(np.isfinite(q_now)):
+                        tau_ff = compute_generalized_gravity(
+                            self._model, q_now, self._control_data,
+                        )[: self._n]
+                if qd is not None:
+                    tau_ff += compute_cartesian_damping_torque(
+                        self._model, self._control_data, self._end_frame_id,
+                        q_now, qd, self._cartesian_damping, self._cartesian_damping_torque_limit,
+                    )
+
                 self._arm_group.send_mit(
                     self._q_target,
                     vel=self._qd_target,
@@ -351,7 +431,7 @@ class RebotArmEndPose:
                     else self._arm_group._pv_vlim
                 )
                 self._arm_group.send_pos_vel(self._q_target, vlim=vlim)
-        if self._has_gripper:
+        if self._has_gripper and self._gripper_target is not None:
             self._gripper_group.send_mit(
                 np.array([self._gripper_target]),
                 kp=self._gripper_group._mit_kp,

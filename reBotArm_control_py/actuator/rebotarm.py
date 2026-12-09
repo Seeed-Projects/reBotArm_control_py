@@ -114,6 +114,8 @@ def load_cfg(hw_yaml: str | None = None) -> dict:
         "groups": data.get("groups", {}),
         "joints": joints,
         "arm_control_mode": str(data.get("arm_control_mode", "posvel")),
+        "urdf_path": data.get("urdf_path"),
+        "end_effector_frame": data.get("end_effector_frame"),
     }
 
 
@@ -280,7 +282,11 @@ class JointGroup:
 
     # ── 使能 / 失能 ────────────────────────────────────────────────────
 
-    def enable(self) -> None:
+    def enable(self, *, strict: bool = False) -> None:
+        if strict:
+            for jc in self._jcfgs:
+                self._mm[jc.name].enable()
+            return
         by_vendor: Dict[str, List[str]] = {}
         for jc in self._jcfgs:
             by_vendor.setdefault(jc.vendor, []).append(jc.name)
@@ -497,6 +503,54 @@ class JointGroup:
             for jc in self._jcfgs
         ], dtype=np.float64)
 
+    def read_hold_positions(self) -> np.ndarray:
+        """Acquire the first position targets without substituting missing values."""
+        positions = []
+        for jc in self._jcfgs:
+            motor = self._mm[jc.name]
+            if jc.vendor == "robstride":
+                if hasattr(motor, "robstride_get_param_f32_host_id"):
+                    pos = motor.robstride_get_param_f32_host_id(0x7019, jc.feedback_id, 30)
+                else:
+                    pos = motor.robstride_get_param_f32(0x7019)
+            else:
+                snapshot_reader = getattr(motor, "get_state_snapshot", None)
+                before = snapshot_reader() if snapshot_reader else None
+                motor.request_feedback()
+                deadline = time.monotonic() + 0.1
+                while True:
+                    self._cm[jc.vendor].poll_feedback_once()
+                    if snapshot_reader:
+                        sample = snapshot_reader()
+                        fresh = sample is not None and (before is None or sample.feedback_sequence > before.feedback_sequence)
+                        state = sample.state if fresh else None
+                    else:
+                        state = motor.get_state()
+                    if state is not None:
+                        pos = state.pos
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"{jc.name} 缺少启动位置反馈")
+                    time.sleep(.001)
+            if not np.isfinite(pos):
+                raise RuntimeError(f"{jc.name} 启动位置无效")
+            positions.append(pos)
+        return np.asarray(positions, dtype=np.float64)
+
+    def get_feedback_positions(self) -> np.ndarray | None:
+        """Read group positions without synthesizing values for missing feedback."""
+        self._request_feedback()
+        positions = []
+        for jc in self._jcfgs:
+            try:
+                state = self._mm[jc.name].get_state()
+            except CallError:
+                return None
+            if state is None:
+                return None
+            positions.append(state.pos)
+        return np.asarray(positions, dtype=np.float64)
+
     def __repr__(self) -> str:
         return f"JointGroup({self.name!r}, joints={self.num_joints}, mode={self._mode})"
 
@@ -536,6 +590,8 @@ class RebotArm:
         self._all_joints: List[JointCfg] = cfg["joints"]
         self._groups_def: dict = cfg["groups"]
         self._arm_control_mode: str = cfg.get("arm_control_mode", "posvel")
+        self._urdf_path: str | None = cfg["urdf_path"]
+        self._end_effector_frame: str | None = cfg["end_effector_frame"]
 
         self._ctrl_map: Dict[str, Controller] = {}
         self._motor_map: Dict[str, any] = {}
@@ -626,6 +682,14 @@ class RebotArm:
     def arm_control_mode(self) -> str:
         """从硬件配置文件读取的默认 arm 控制模式（"mit" 或 "posvel"）。"""
         return self._arm_control_mode
+
+    @property
+    def urdf_path(self) -> str | None:
+        return self._urdf_path
+
+    @property
+    def end_effector_frame(self) -> str | None:
+        return self._end_effector_frame
 
     @property
     def hardware_yaml(self) -> str:

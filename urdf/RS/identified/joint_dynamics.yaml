@@ -1,0 +1,176 @@
+# Identified RS parameters from rebot-dynamics-id @ 50fda2f. See LICENSE.
+schema_version: 2
+model: rebot_rs
+calibrated_urdf: rebot_rs.urdf
+effective_delay_seconds: 0.0
+friction_model:
+  type: compact_passive
+  v_c_rad_s: 0.03
+  v_s_rad_s: 0.1
+  load_ref_torque_nm:
+  - 10.0
+  - 10.0
+  - 8.0
+  - 2.0
+  - 1.5
+  - 1.0
+joints:
+- name: joint1
+  armature_kg_m2: 0.005868799893711299
+  f_c_static_nm: 0.1478886526823044
+  friction:
+    coulomb_pos: 0.46474329600477565
+    coulomb_neg: 0.4540721515873875
+    viscous_pos: 0.0
+    viscous_neg: 0.0
+    stribeck: 0.0
+    load_coulomb: 0.04485144238489347
+- name: joint2
+  armature_kg_m2: 0.010647521645244113
+  f_c_static_nm: 0.04537783384323113
+  friction:
+    coulomb_pos: 0.0
+    coulomb_neg: 0.22346293222591732
+    viscous_pos: 0.0
+    viscous_neg: 0.0
+    stribeck: 0.0
+    load_coulomb: 0.3047978656858281
+- name: joint3
+  armature_kg_m2: 0.008872764740895654
+  f_c_static_nm: 0.03930455446243297
+  friction:
+    coulomb_pos: 0.17502873659638263
+    coulomb_neg: 0.159132866697282
+    viscous_pos: 0.0
+    viscous_neg: 0.0
+    stribeck: 0.0
+    load_coulomb: 0.17803749850211953
+- name: joint4
+  armature_kg_m2: 0.0017181529771100217
+  f_c_static_nm: 0.07619210600852967
+  friction:
+    coulomb_pos: 0.12731082037851177
+    coulomb_neg: 0.16140460448093596
+    viscous_pos: 0.023574467794872187
+    viscous_neg: 0.0
+    stribeck: 0.0
+    load_coulomb: 0.02400653563975768
+- name: joint5
+  armature_kg_m2: 0.0017420356072713739
+  f_c_static_nm: 0.06651576012372971
+  friction:
+    coulomb_pos: 0.13256266612346912
+    coulomb_neg: 0.10386540057694621
+    viscous_pos: 0.0
+    viscous_neg: 0.008774704995948724
+    stribeck: 0.0
+    load_coulomb: 0.0
+- name: joint6
+  armature_kg_m2: 0.0006
+  f_c_static_nm: 0.18109906524419783
+  friction:
+    coulomb_pos: 0.10234816864394301
+    coulomb_neg: 0.10399407442679715
+    viscous_pos: 0.00961917671899942
+    viscous_neg: 0.0
+    stribeck: 0.0
+    load_coulomb: 0.03827975408781767
+links:
+- name: link1
+  mass_kg: 0.443
+  com_m:
+  - 0.00815522973685686
+  - 0.00124624568079546
+  - 0.0330750219717587
+  inertia_com_kg_m2:
+    ixx: 0.0008151685400592864
+    ixy: -1.2599527825253127e-06
+    ixz: -0.00011001145647774765
+    iyy: 0.000605902854655289
+    iyz: -3.867077373174974e-06
+    izz: 0.0005929026979390017
+- name: link2
+  mass_kg: 1.9999999505582715
+  com_m:
+  - -0.10960218761945269
+  - -0.007776127897478758
+  - -0.027147852676291325
+  inertia_com_kg_m2:
+    ixx: 0.001280366952603442
+    ixy: -0.0003640160138940857
+    ixz: -0.00022312133107706372
+    iyy: 0.013233742311506725
+    iyz: 1.3408486439578694e-06
+    izz: 0.0131356942768721
+- name: link3
+  mass_kg: 1.0194151695841887
+  com_m:
+  - 0.11551865073509561
+  - -0.0400760104642506
+  - -0.029239120224801223
+  inertia_com_kg_m2:
+    ixx: 0.0012513167366861406
+    ixy: 0.0003880959091012843
+    ixz: 6.55970981769769e-05
+    iyy: 0.00370041288437012
+    iyz: -1.017802315437754e-05
+    izz: 0.003788432726973337
+- name: link4
+  mass_kg: 0.6063983197574268
+  com_m:
+  - 0.055442983653025184
+  - -0.04761993381769591
+  - -0.03468032265818434
+  inertia_com_kg_m2:
+    ixx: 0.0009215136612029569
+    ixy: 0.00033183095831123947
+    ixz: -1.1794544566985136e-05
+    iyy: 0.0010170190487019902
+    iyz: 2.0565470218701592e-05
+    izz: 0.001027976911755854
+- name: link5
+  mass_kg: 0.5047802166641426
+  com_m:
+  - -0.010553690213920122
+  - 0.0029385775758699042
+  - 0.0516644353966815
+  inertia_com_kg_m2:
+    ixx: 0.000433338671037672
+    ixy: 1.5579896532408434e-06
+    ixz: 7.153907499032232e-05
+    iyy: 0.0004893249566727274
+    iyz: -5.990641495223429e-06
+    izz: 0.00031869658747903855
+- name: link6
+  mass_kg: 0.05524669729745853
+  com_m:
+  - -0.002164368217183647
+  - 0.00018497826769977682
+  - 0.01302907886467186
+  inertia_com_kg_m2:
+    ixx: 1.296942349628916e-05
+    ixy: 1.592883450178301e-08
+    ixz: 4.986249668055065e-09
+    iyy: 1.2863708371025073e-05
+    iyz: -1.1631858999539926e-09
+    izz: 2.502408438603577e-05
+- name: end_link
+  mass_kg: 0.6744025638800673
+  com_m:
+  - -0.10057089524295056
+  - 3.4469426922915705e-05
+  - -0.0007920396442590038
+  inertia_com_kg_m2:
+    ixx: 0.0005366159611980906
+    ixy: 6.219989041171567e-06
+    ixz: 2.8531287194023068e-05
+    iyy: 0.000490892779856096
+    iyz: -3.6749968272035086e-06
+    izz: 0.0007955989012234543
+metadata:
+  static_data: static_v3.csv
+  dynamic_data: dynamic_train_v3/excitation.npz
+  solver: scipy
+  friction_mode: compact
+  use_gls: true
+  internal_harmonic_nuisance_decoupled: true

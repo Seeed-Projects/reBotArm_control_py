@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10, <3.12"
 resolution-markers = [
     "python_full_version >= '3.11'",
@@ -740,18 +740,18 @@ wheels = [
 
 [[package]]
 name = "motorbridge"
-version = "0.5.0"
+version = "0.6.1"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
-sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/25/0e/ee33fdc5eb61bc9a903de591b01501eb2307c6d904665d1ef4d4cf501557/motorbridge-0.5.0.tar.gz", hash = "sha256:4020e61317383c2b7dde386dc480ad06aa59fd2401d348d1363c87e64f73e923", size = 42560, upload-time = "2026-07-22T03:04:49.596Z" }
+sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/5c/0b/9fa9e5e3edc6816235e771014e0ae374e85ceed8f86c1bacbb8a62d2dc12/motorbridge-0.6.1.tar.gz", hash = "sha256:a010a47eb34352a404b40ce7311bc9e8a7581330fa3d3bddfa2ac843ddde55bf", size = 51249, upload-time = "2026-11-20T07:04:25.425Z" }
 wheels = [
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/c2/02/f91672729116006f33d90a38099b2e72323253c8613fcce7e69d52d0132d/motorbridge-0.5.0-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:6536a87d8fa30f87a255808bfa6af72b99666cbfe66fce3238755d8b05d61068", size = 1239270, upload-time = "2026-07-22T03:04:29.196Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/8e/ea/8e572c8901d158d8554920c5dc8d5e34a6b0bbc9210c02f3396fb32993b9/motorbridge-0.5.0-cp310-cp310-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:92235b3fc40d1e42bbd57f5a17264103f8dc35c7a9af4cc951c0c3b6a4a1a384", size = 1327519, upload-time = "2026-07-22T03:04:30.428Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/0f/f8/2847f976b7c2baf63f5f47601c81dd542d4773f64d2d7ba8b94eab40c216/motorbridge-0.5.0-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:22079d096ef0e7cc907861ac298b649acdba4acdad7cdcfbc031dd696b737cbb", size = 1346368, upload-time = "2026-07-22T03:04:31.712Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/ac/63/5a6e1cfaf62c6daaf54e3ba05c89ca2fba4c861bf9592361b2eaa4b1c480/motorbridge-0.5.0-cp310-cp310-win_amd64.whl", hash = "sha256:d29a7b50fbfeb872b463a98486ae2c273bef9059accb9e7d9ccd5412414b22d2", size = 1034845, upload-time = "2026-07-22T03:04:32.804Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/4d/04/219d735028ebe2aa2cd3ba459729b75769def4247aa4e3694a7bee2f2069/motorbridge-0.5.0-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:23b210912df2e9d9e0f4973d9fceaf6c80171a8f523d815ef5187989cac7788f", size = 1239270, upload-time = "2026-07-22T03:04:34.092Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/cc/d8/28070c95ad150a39672bea82639579130fbfd24a62defdda73204f7ed825/motorbridge-0.5.0-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:1f06c68b7a7be3a40722491684f3c1b82ed39ad8b9adfd1c1c26d7a87bbeb518", size = 1327518, upload-time = "2026-07-22T03:04:35.497Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/5d/aa/5c5dcde34d40cd53f8b83a1a143df5d1dc6c3f168735abe1b25860a7da63/motorbridge-0.5.0-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:a403e31a28148c3836ca715bbdc527f0c730dd0b61ac8b140488d86fc81dcdf1", size = 1346366, upload-time = "2026-07-22T03:04:36.78Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/1d/f2/8356955f7419d0e980d868809e62d0ea03e775034533897efe148066b47d/motorbridge-0.5.0-cp311-cp311-win_amd64.whl", hash = "sha256:1f7fb17017f2065a49f6830833c9458066205c1ca83fec678348e2678d2dd3c3", size = 1034844, upload-time = "2026-07-22T03:04:37.916Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/b6/c5/238cd73514291d1475cbd076ce1f98906537a54baa316282a402f5c052dc/motorbridge-0.6.1-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:91c2637d061f7008585953542e7c505e9f2887c56519349277336cdaca9a2796", size = 1311067, upload-time = "2026-11-20T07:04:04.262Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/9f/3f/e9e38140d64373e61d067f98f4215649a827110fadfc2e225ef099163d6a/motorbridge-0.6.1-cp310-cp310-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:5727be3b280ae447fda016117ace0cba0ccc33a56fbd2920bda67f559f593151", size = 1406986, upload-time = "2026-11-20T07:04:05.83Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/01/aa/135e5c8d66bd60ea6f653ce327362dcd8b68b4da7b16d4575fe8c8d10223/motorbridge-0.6.1-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:3d45c1f94a1262f8b25e704491793792d792dc4aa39990415cbe455fd1353f1e", size = 1423930, upload-time = "2026-11-20T07:04:06.978Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/40/16/e4ddfead30f06769929025052373f26f42e011bb0181aaa5c41acebda5e6/motorbridge-0.6.1-cp310-cp310-win_amd64.whl", hash = "sha256:60690222cb5984a24a40598096a000714160183c44af9a5319e9434f7de3ddc7", size = 1092569, upload-time = "2026-11-20T07:04:08.039Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/de/63/deb1d188bb485be32460ad54375263da922a6655ed52e017f4b8c86a8ca7/motorbridge-0.6.1-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:12d2de253afc8d8372c5eaa05772fb428ac09ebfcfadc42e7a168313fcddfe35", size = 1311066, upload-time = "2026-11-20T07:04:09.2Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/93/63/6cd59251c88dfd2b7d68ef122f80846dc77daf93d96400350ce265e46219/motorbridge-0.6.1-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:d515825d8992dc240f689bf5f545e4e4de56489dc80b02b614464e81f3957683", size = 1406986, upload-time = "2026-11-20T07:04:10.268Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/8e/61/01f33b1c6dd53e0cbb961f2605547edc2a4e80b5f2a11cc584aeead0a5a5/motorbridge-0.6.1-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:857921d45381018875fd94dadbf035c2f5e9048d353077a6568cb8112eddaa95", size = 1423930, upload-time = "2026-11-20T07:04:11.624Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/25/5f/9d21541ac3993f9c98128713ccff6a0ad281a0ee064374dbf21a16b28ef1/motorbridge-0.6.1-cp311-cp311-win_amd64.whl", hash = "sha256:08f3c997e10f2c2ba2f22f3491f4599d7f2f861bb9b78f8f532eb009c8140ac7", size = 1092567, upload-time = "2026-11-20T07:04:12.63Z" },
 ]
 
 [[package]]
@@ -1081,7 +1081,7 @@ dependencies = [
 requires-dist = [
     { name = "matplotlib", specifier = ">=3.10.0" },
     { name = "meshcat", specifier = ">=0.3.2" },
-    { name = "motorbridge", specifier = ">=0.4.9" },
+    { name = "motorbridge", specifier = "==0.6.1" },
     { name = "numpy", specifier = ">=1.23.4" },
     { name = "pin", specifier = ">=3.9.0" },
     { name = "pyyaml", specifier = ">=6.0" },

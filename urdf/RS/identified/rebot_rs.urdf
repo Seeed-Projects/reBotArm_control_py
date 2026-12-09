@@ -1,0 +1,107 @@
+<robot name="rebot_rs_calibrated">
+  <!-- Dynamics-only excerpt of pioneer-yolo-12/rebot-dynamics-id @ 50fda2f058c8c3f3d53c931daa6e83d718d00906. See LICENSE. -->
+  <link name="base_link">
+    <inertial>
+      <origin xyz="2.11732048988048E-06 -1.20366885207813E-04 2.43592189046151E-02" rpy="0 0 0" />
+      <mass value="1.1667" />
+      <inertia ixx="2.9167493776e-03" ixy="-1.0535402317e-08" ixz="-1.1316437857e-07" iyy="2.0349818710e-03" iyz="3.1963830031e-06" izz="3.6333238551e-03" />
+    </inertial>
+  </link>
+  <link name="link1">
+    <inertial>
+      <origin xyz="0.00815522973686 0.0012462456808 0.0330750219718" rpy="0 0 0" />
+      <mass value="0.443" />
+      <inertia ixx="0.000815168540059" ixy="-1.25995278253e-06" ixz="-0.000110011456478" iyy="0.000605902854655" iyz="-3.86707737317e-06" izz="0.000592902697939" />
+    </inertial>
+  </link>
+  <link name="link2">
+    <inertial>
+      <origin xyz="-0.109602187619 -0.00777612789748 -0.0271478526763" rpy="0 0 0" />
+      <mass value="1.99999995056" />
+      <inertia ixx="0.0012803669526" ixy="-0.000364016013894" ixz="-0.000223121331077" iyy="0.0132337423115" iyz="1.34084864396e-06" izz="0.0131356942769" />
+    </inertial>
+  </link>
+  <link name="link3">
+    <inertial>
+      <origin xyz="0.115518650735 -0.0400760104643 -0.0292391202248" rpy="0 0 0" />
+      <mass value="1.01941516958" />
+      <inertia ixx="0.00125131673669" ixy="0.000388095909101" ixz="6.5597098177e-05" iyy="0.00370041288437" iyz="-1.01780231544e-05" izz="0.00378843272697" />
+    </inertial>
+  </link>
+  <link name="link4">
+    <inertial>
+      <origin xyz="0.055442983653 -0.0476199338177 -0.0346803226582" rpy="0 0 0" />
+      <mass value="0.606398319757" />
+      <inertia ixx="0.000921513661203" ixy="0.000331830958311" ixz="-1.1794544567e-05" iyy="0.0010170190487" iyz="2.05654702187e-05" izz="0.00102797691176" />
+    </inertial>
+  </link>
+  <link name="link5">
+    <inertial>
+      <origin xyz="-0.0105536902139 0.00293857757587 0.0516644353967" rpy="0 0 0" />
+      <mass value="0.504780216664" />
+      <inertia ixx="0.000433338671038" ixy="1.55798965324e-06" ixz="7.15390749903e-05" iyy="0.000489324956673" iyz="-5.99064149522e-06" izz="0.000318696587479" />
+    </inertial>
+  </link>
+  <link name="link6">
+    <inertial>
+      <origin xyz="-0.00216436821718 0.0001849782677 0.0130290788647" rpy="0 0 0" />
+      <mass value="0.0552466972975" />
+      <inertia ixx="1.29694234963e-05" ixy="1.59288345018e-08" ixz="4.98624966806e-09" iyy="1.2863708371e-05" iyz="-1.16318589995e-09" izz="2.5024084386e-05" />
+    </inertial>
+  </link>
+  <link name="end_link">
+    <inertial>
+      <origin xyz="-0.100570895243 3.44694269229e-05 -0.000792039644259" rpy="0 0 0" />
+      <mass value="0.67440256388" />
+      <inertia ixx="0.000536615961198" ixy="6.21998904117e-06" ixz="2.8531287194e-05" iyy="0.000490892779856" iyz="-3.6749968272e-06" izz="0.000795598901223" />
+    </inertial>
+  </link>
+  <joint name="joint1" type="revolute">
+    <origin xyz="-0.00034283 -0.00098683 0.075" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="link1" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-2.8" upper="2.8" effort="36" velocity="50" />
+  </joint>
+  <joint name="joint2" type="revolute">
+    <origin xyz="0.020343 0.027237 0.07" rpy="-1.5708 0 0" />
+    <parent link="link1" />
+    <child link="link2" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="3.14" effort="36" velocity="50" />
+  </joint>
+  <joint name="joint3" type="revolute">
+    <origin xyz="-0.236 0 0" rpy="0 0 0" />
+    <parent link="link2" />
+    <child link="link3" />
+    <axis xyz="0 0 -1" />
+    <limit lower="0" upper="3.14" effort="36" velocity="50" />
+  </joint>
+  <joint name="joint4" type="revolute">
+    <origin xyz="0.228 -0.072746 0.0045" rpy="0 0 0" />
+    <parent link="link3" />
+    <child link="link4" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
+  </joint>
+  <joint name="joint5" type="revolute">
+    <origin xyz="0.087 -0.048 -0.03075" rpy="-1.5708 0 0" />
+    <parent link="link4" />
+    <child link="link5" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
+  </joint>
+  <joint name="joint6" type="revolute">
+    <origin xyz="0.0365 0 0.048" rpy="0 1.5708 0" />
+    <parent link="link5" />
+    <child link="link6" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
+  </joint>
+  <joint name="end_joint" type="fixed">
+    <origin xyz="0 0 0.16621" rpy="3.1416 -1.5708 0" />
+    <parent link="link6" />
+    <child link="end_link" />
+    <axis xyz="0 0 0" />
+  </joint>
+</robot>
