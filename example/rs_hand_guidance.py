@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from reBotArm_control_py.impedance_panel import Tuning, open_panel
 from reBotArm_control_py.actuator import load_cfg
+from reBotArm_control_py.actuator.temperature import TemperatureProtection
 from reBotArm_control_py.controllers.cartesian_damping import (
     cartesian_pose_error, damping_torque_from_twist,
     effective_mass_damping, impedance_torque_from_error,
@@ -50,6 +51,30 @@ JOINT_STIFFNESS = 2.0  # N·m/rad, per arm joint
 JOINT_DAMPING = 0.08  # N·m·s/rad
 JOINT2_BRAKE_RANGE = np.deg2rad(12.)
 BOUNDARY_DAMPING = .4  # N·m·s/rad
+
+
+class GuidanceMotor:
+    """Serialize example commands and mechPos reads with the SDK thermal return."""
+
+    def __init__(self, joint, motor, protection):
+        self.name = joint.name
+        self.motor = motor
+        self.protection = protection
+        self.get_state_snapshot = motor.get_state_snapshot
+        self.robstride_get_fault_report = motor.robstride_get_fault_report
+
+    def robstride_get_param_f32_host_id(self, *args):
+        with self.protection.command():
+            return self.motor.robstride_get_param_f32_host_id(*args)
+
+    def enable(self):
+        with self.protection.command():
+            self.protection.before_enable([self.name])
+            self.motor.enable()
+
+    def send_mit(self, *args):
+        with self.protection.command():
+            self.motor.send_mit(*args)
 
 
 def check_motor_status(motor, joint, enabled):
@@ -222,7 +247,7 @@ def check_startup_drift(joints, reference, measured, phase):
                            f"（允许 {np.degrees(START_TOLERANCE):g}°）")
 
 
-def engage(motors, joints, cleanup, model, *, impedance=False, panel=None):
+def engage(motors, joints, model, *, impedance=False, panel=None):
     data = model.createData()
     zeros = np.zeros(len(joints))
     # Mode negotiation may take time. Check for a stable pose after it,
@@ -242,7 +267,6 @@ def engage(motors, joints, cleanup, model, *, impedance=False, panel=None):
     if panel:
         panel.read()  # Detect a closed window before enabling any drive.
     for motor in motors:
-        cleanup.callback(motor.disable)
         motor.enable()
         motor.send_mit(0., 0., 0., 0., 0.)
     # Renew status replies for the first drives after the last enable ACK.
@@ -631,6 +655,7 @@ def run(args, cfg, model, frame_id, joints, output):
     phase = "连接及初始检查"
     log_file = None
     outcome = "正常结束"
+    protection = None
     if not args.preflight:
         print("请保持工作区净空，并为失能后的机械臂提供支撑。Ctrl+C 结束测试。", flush=True)
         print("请托稳至“手动拖动已就绪”。拖动越界时继续重力支撑，输入 q 后准备回零；终端输入断开也会尝试回零。"
@@ -687,10 +712,16 @@ def run(args, cfg, model, frame_id, joints, output):
                                               np.zeros(len(joints)))
                 print(f"当前模型重力前馈 {gravity.round(3)} N·m（只读预估）")
                 return
+            motor_map = {joint.name: motor for joint, motor in zip(joints, motors)}
+            protection = TemperatureProtection(joints, motor_map, cfg["temperatures"])
+            cleanup.callback(protection.close, disable_armed=True)
+            protection.start()
             for motor in motors:
-                motor.ensure_mode(Mode.MIT, 1000)
+                with protection.command():
+                    motor.ensure_mode(Mode.MIT, 1000)
+            motors = [GuidanceMotor(j, m, protection) for j, m in zip(joints, motors)]
             phase = "使能及重力补偿建立"
-            initial_sample = engage(motors, joints, cleanup, model, impedance=args.stiffness is not None, panel=panel)
+            initial_sample = engage(motors, joints, model, impedance=args.stiffness is not None, panel=panel)
             phase = "手动拖动"
             home_phase = "回零"
             try:
@@ -700,6 +731,8 @@ def run(args, cfg, model, frame_id, joints, output):
                 print(f"{error}。结束拖动。", flush=True)
             except KeyboardInterrupt:
                 print("已停止手动拖动。", flush=True)
+            if protection.reason:
+                raise RuntimeError(protection.reason)
             phase = home_phase
             if panel:
                 try:
@@ -707,8 +740,14 @@ def run(args, cfg, model, frame_id, joints, output):
                 except OSError:
                     pass  # Closing the panel is itself a request to return home.
             safe_home_after_drag(model, motors, joints, args.torque_limit)
+        if protection and protection.reason:
+            raise RuntimeError(protection.reason)
     except BaseException as error:
         outcome = str(error) or type(error).__name__
+        if isinstance(error, Exception) and protection and protection.reason and outcome != protection.reason:
+            # A thermal return can escalate while ExitStack waits for it.
+            outcome = f"{protection.reason}（{outcome}）"
+            raise RuntimeError(outcome) from error
         raise
     finally:
         if log_file is not None:

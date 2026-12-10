@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from tempfile import TemporaryDirectory
+from threading import Event
 
 import numpy as np
 
@@ -30,10 +31,11 @@ class ExampleStartupTests(TestCase):
         self.motors = [Mock() for _ in joints]
         for i, motor in enumerate(self.motors):
             motor.robstride_get_param_f32_host_id.side_effect = lambda *args, i=i: self.q[i]
+            motor.robstride_get_param_i8.return_value = 0
             motor.robstride_get_fault_report.return_value = (0, 0)
             motor.get_state_snapshot.return_value = SimpleNamespace(
                 feedback_age_s=.001, feedback_sequence=7,
-                state=SimpleNamespace(arbitration_id=0, status_code=2, torq=float(i)))
+                state=SimpleNamespace(arbitration_id=0, status_code=2, torq=float(i), t_mos=30., pos=self.q[i]))
             motor.send_mit.side_effect = lambda pos, vel, kp, kd, tau, i=i: self.follow(i, pos, kp)
         bus = Mock()
         by_id = {joint.motor_id: motor for joint, motor in zip(joints, self.motors)}
@@ -53,6 +55,7 @@ class ExampleStartupTests(TestCase):
     def follow(self, joint, position, kp):
         if kp:
             self.q[joint] = position
+            self.motors[joint].get_state_snapshot.return_value.state.pos = position
 
     def sleep(self, dt):
         self.now += dt
@@ -61,11 +64,89 @@ class ExampleStartupTests(TestCase):
         self.args.preflight = True
         ab.run(*self.run_args)
         for motor in self.motors:
+            motor.robstride_set_active_report.assert_not_called()
             motor.ensure_mode.assert_not_called()
             motor.enable.assert_not_called()
             motor.send_mit.assert_not_called()
             motor.disable.assert_not_called()
         self.assertFalse(self.csv.exists())
+
+    def test_temperature_warning_keeps_hand_guidance_active(self):
+        state = self.motors[2].get_state_snapshot.return_value.state
+        state.t_mos = self.run_args[1]["temperatures"].alarm_c
+        with self.assertLogs("reBotArm_control_py.actuator.temperature", level="WARNING") as messages, \
+                patch.object(ab, "read_drag_command", side_effect=[None, "q"]), \
+                patch.object(ab, "safe_home_after_drag") as home:
+            ab.run(*self.run_args)
+        self.assertEqual(len(messages.output), 1)
+        self.assertIn("joint3", messages.output[0])
+        home.assert_called_once()
+        for motor in self.motors:
+            motor.enable.assert_called_once()
+            self.assertTrue(motor.send_mit.called)
+
+    def test_hot_drive_prevents_enable(self):
+        self.motors[3].get_state_snapshot.return_value.state.t_mos = 140.
+        with self.assertRaisesRegex(RuntimeError, "joint4 140.0°C"):
+            ab.run(*self.run_args)
+        for motor in self.motors:
+            motor.enable.assert_not_called()
+            motor.send_mit.assert_not_called()
+
+    def test_thermal_return_owns_motors_until_settled(self):
+        takeover = Event()
+        def thermal_mode(*_):
+            takeover.set()
+            return 0
+
+        self.motors[0].robstride_get_param_i8.side_effect = thermal_mode
+
+        def overheat():
+            self.motors[1].get_state_snapshot.return_value.state.t_mos = 125.
+            self.assertTrue(takeover.wait(2.))
+            return "q"
+
+        with patch.object(ab, "read_drag_command", side_effect=overheat), \
+                patch.object(ab, "safe_home_after_drag") as normal_home, \
+                self.assertRaisesRegex(RuntimeError, "joint2 125.0°C"):
+            ab.run(*self.run_args)
+        normal_home.assert_not_called()
+        np.testing.assert_allclose(self.q, 0., atol=1e-9)
+        for motor in self.motors:
+            motor.disable.assert_called_once()
+            self.assertEqual([c.args[0] for c in motor.robstride_set_active_report.call_args_list], [True, False])
+
+    def test_escalation_during_impedance_home_is_logged(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        takeover = Event()
+        motor = self.motors[0]
+        state = motor.get_state_snapshot.return_value.state
+
+        def thermal_mode(*_):
+            takeover.set()
+            return 0
+
+        def send(pos, vel, kp, kd, tau):
+            self.follow(0, pos, kp)
+            if takeover.is_set():
+                state.t_mos = 140.
+
+        def normal_home(model, motors, joints, torque_limit):
+            state.t_mos = 125.
+            self.assertTrue(takeover.wait(2.))
+            # The foreground's next motion frame must be rejected.
+            motors[0].send_mit(99., 0., 0., 0., 0.)
+
+        motor.robstride_get_param_i8.side_effect = thermal_mode
+        motor.send_mit.side_effect = send
+        with patch.object(ab, "read_drag_command", return_value="q"), \
+                patch.object(ab, "safe_home_after_drag", side_effect=normal_home), \
+                self.assertRaisesRegex(RuntimeError, "joint1 140.0°C"):
+            ab.run(*self.run_args)
+        self.assertIn("140.0°C", self.csv.with_suffix(".exit.txt").read_text())
+        self.assertFalse(any(c.args[0] == 99. for c in motor.send_mit.call_args_list))
+        for drive in self.motors:
+            drive.disable.assert_called_once()
 
     def test_identified_gravity_sent_in_impedance_mode(self):
         self.args.stiffness = ab.DEFAULT_STIFFNESS
@@ -270,7 +351,10 @@ class ExampleStartupTests(TestCase):
                 patch.object(ab, "read_drag_command", return_value=None), \
                 patch.object(ab, "safe_home_after_drag") as home:
             ab.run(*self.run_args)
-        home.assert_called_once_with(self.run_args[2], self.motors, self.run_args[4], 1.5)
+        home.assert_called_once()
+        model, motors, joints, limit = home.call_args.args
+        self.assertEqual((model, joints, limit), (self.run_args[2], self.run_args[4], 1.5))
+        self.assertEqual([m.motor for m in motors], self.motors)
         with self.csv.open() as stream:
             rows = list(csv.DictReader(stream))
         self.assertEqual([r["damping_mode"] for r in rows[:4]], ["fixed", "fixed", "fixed", "mass"])

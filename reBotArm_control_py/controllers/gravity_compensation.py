@@ -122,7 +122,7 @@ class GravityCompensation:
         if self._enabled_joints:
             for name in self._enabled_joints:
                 if name in robot._motor_map:
-                    robot._motor_map[name].enable()
+                    robot.enable_joint(name)
             print(
                 f"[安全模式 / Safety mode] 仅使能电机 / Motors enabled: "
                 f"{self._enabled_joints}"
@@ -156,6 +156,9 @@ class GravityCompensation:
             return
         robot = self.rebotarm
         robot.stop_control_loop()
+        if robot.temperature_stop_reason:
+            self._running = False
+            return
 
         # Hold current position with stiff gains + gravity feedforward,
         # matching the web "stop gravity compensation" behaviour.
@@ -263,6 +266,8 @@ class GravityCompensation:
         从当前位置平滑运动到零位，使用刚性增益保持稳定。
         应在 ``end()`` 之后、``disconnect()`` 之前调用。
         """
+        if self.rebotarm.temperature_stop_reason:
+            return
         if self._hold_kp is None:
             raise RuntimeError("safe_home() 需先调用 start()")
         robot = self.rebotarm

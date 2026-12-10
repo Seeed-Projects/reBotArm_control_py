@@ -28,6 +28,11 @@ arm_control_mode: "mit"
 channel: can0
 rate: 500
 
+temperatures:
+  alarm_c: 110.0
+  return_zero_c: 125.0
+  disconnect_c: 140.0
+
 groups:
   arm:
     joints: [joint1, joint2, joint3, joint4, joint5, joint6]

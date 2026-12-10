@@ -239,7 +239,7 @@ class RebotArmEndPose:
         settle_thresh: float = 0.01,
         timeout: float = 15.0,
     ) -> None:
-        if not self._running:
+        if not self._running or self.rebotarm.temperature_stop_reason:
             return
 
         q_curr, _, _ = self.rebotarm.get_state()
@@ -295,7 +295,7 @@ class RebotArmEndPose:
         pitch: float = 0.0,
         yaw: float = 0.0,
     ) -> bool:
-        if not self._running:
+        if not self._running or self.rebotarm.temperature_stop_reason:
             return False
 
         q_curr, _, _ = self.rebotarm.get_state()
@@ -326,7 +326,7 @@ class RebotArmEndPose:
         yaw: float = 0.0,
         duration: float = 2.0,
     ) -> bool:
-        if not self._running:
+        if not self._running or self.rebotarm.temperature_stop_reason:
             return False
 
         q_start, _, _ = self.rebotarm.get_state()
@@ -445,7 +445,8 @@ class RebotArmEndPose:
         n = len(self._traj)
         interval = duration / n if n > 0 else self._dt
         for i in range(n):
-            if self._stop_send.is_set():
+            if self._stop_send.is_set() or self.rebotarm.temperature_stop_reason:
+                self._moving = False
                 return
             self._q_target[:] = self._traj[i]
             time.sleep(interval)

@@ -15,6 +15,20 @@
 - **DM 版本（达妙电机）**: [https://wiki.seeedstudio.com/cn/rebot_arm_b601_dm_pinocchio_meshcat/](https://wiki.seeedstudio.com/cn/rebot_arm_b601_dm_pinocchio_meshcat/)
 - **RS 版本（灵足电机）**: [https://wiki.seeedstudio.com/cn/rebot_arm_b601_rs_pinocchio_meshcat/](https://wiki.seeedstudio.com/cn/rebot_arm_b601_rs_pinocchio_meshcat/)
 
+## RS 和 DM 温度保护
+
+`RebotArm.connect()` 启动温度监测，覆盖通过 SDK 操作的关节和夹爪。RS 读取状态帧温度，DM 取 MOS 和转子温度的较高值。两个硬件 YAML 的 `temperatures` 段分别配置以下阈值。
+
+| 任一电机温度 | SDK 动作 |
+| --- | --- |
+| ≥ 110°C | 报警，继续当前动作 |
+| ≥ 125°C | 中止普通控制，让已使能的关节从当前位置缓慢回零，到位后全部失能 |
+| ≥ 140°C | 立即请求所有电机失能，包括回零途中 |
+
+正常运行时每 0.5 秒检查一次。高温回零期间继续检查温度和位置反馈，电机报告硬件过温故障、已使能电机反馈过期或回零失败时，SDK 会请求失能。可通过 `robot.temperature_stop_reason` 查看停机原因。停机后要恢复控制，待电机冷却，再重新连接并使能。保护使用软件阈值，电机固件也可能更早触发保护。
+
+示例 11、12 的运动模式也使用这套保护，监测参与拖动的六个 RS 关节。保护覆盖使能、重力补偿、拖动、阻抗控制和正常回零卸力。高温回零由 SDK 接管，期间仍监测紧急失能阈值。`--preflight` 只读检查，`--dry-run` 离线运行。
+
 ## 当前 RS 模型
 
 当前 RS URDF 使用实测质量和质心。模型总质量为 6.5503 kg，每侧夹爪手指为 55.9 g，滑动行程各为 0–50 mm。 [URDF 源文件](urdf/RS/urdf/ReBot_Arm_RS.urdf)

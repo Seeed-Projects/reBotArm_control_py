@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -39,6 +40,8 @@ import numpy as np
 import yaml
 
 from motorbridge import Controller, Mode, CallError
+
+from .temperature import TemperatureLimits, TemperatureProtection
 
 _CFG_DIR = Path(__file__).parent.parent.parent / "config"
 _GLOBAL_CFG = _CFG_DIR / "rebotarm.yaml"
@@ -113,6 +116,7 @@ def load_cfg(hw_yaml: str | None = None) -> dict:
         "rate": float(data.get("rate", 500.0)),
         "groups": data.get("groups", {}),
         "joints": joints,
+        "temperatures": TemperatureLimits(**data.get("temperatures", {})),
         "arm_control_mode": str(data.get("arm_control_mode", "posvel")),
         "urdf_path": data.get("urdf_path"),
         "end_effector_frame": data.get("end_effector_frame"),
@@ -253,8 +257,11 @@ class JointGroup:
         all_joints: List[JointCfg],
         motor_map: Dict[str, any],
         ctrl_map: Dict[str, Controller],
+        protection: TemperatureProtection | None = None,
     ) -> None:
+        self._protection = protection
         self.name = name
+        self._all_joints = all_joints
         self._jn: List[str] = joint_names
         self._jcfgs: List[JointCfg] = [
             next(j for j in all_joints if j.name == n) for n in joint_names
@@ -282,17 +289,27 @@ class JointGroup:
 
     # ── 使能 / 失能 ────────────────────────────────────────────────────
 
+    def _command(self):
+        return self._protection.command() if self._protection else nullcontext()
+
+    def _enable(self, names, enable):
+        with self._command():
+            if self._protection:
+                self._protection.before_enable(names)
+            enable()
+
     def enable(self, *, strict: bool = False) -> None:
         if strict:
             for jc in self._jcfgs:
-                self._mm[jc.name].enable()
+                self._enable([jc.name], self._mm[jc.name].enable)
             return
         by_vendor: Dict[str, List[str]] = {}
         for jc in self._jcfgs:
             by_vendor.setdefault(jc.vendor, []).append(jc.name)
         for vendor in by_vendor:
             try:
-                self._cm[vendor].enable_all()
+                self._enable([j.name for j in self._all_joints if j.vendor == vendor],
+                             self._cm[vendor].enable_all)
             except CallError as e:
                 print(f"[{self.name}/enable] {e}")
             time.sleep(0.05)
@@ -303,7 +320,13 @@ class JointGroup:
             by_vendor.setdefault(jc.vendor, []).append(jc.name)
         for vendor in by_vendor:
             try:
-                self._cm[vendor].disable_all()
+                protection = self._protection
+                with protection.lock if protection else nullcontext():
+                    if protection:
+                        protection.abort_return()
+                    self._cm[vendor].disable_all()
+                    if protection:
+                        protection.armed.difference_update(j.name for j in self._all_joints if j.vendor == vendor)
             except CallError as e:
                 print(f"[{self.name}/disable] {e}")
             time.sleep(0.05)
@@ -343,7 +366,8 @@ class JointGroup:
         ok = True
         for jc in self._jcfgs:
             try:
-                self._mm[jc.name].ensure_mode(Mode.MIT, 1000)
+                with self._command():
+                    self._mm[jc.name].ensure_mode(Mode.MIT, 1000)
             except CallError as e:
                 print(f"[{self.name}/mode_mit/{jc.name}] {e}")
                 ok = False
@@ -360,9 +384,11 @@ class JointGroup:
             self._pv_vlim = np.asarray(vlim, dtype=np.float64).reshape(-1)
         ok = True
         for jc in self._jcfgs:
-            self._write_pv_params(jc)
+            with self._command():
+                self._write_pv_params(jc)
             try:
-                self._mm[jc.name].ensure_mode(Mode.POS_VEL, 1000)
+                with self._command():
+                    self._mm[jc.name].ensure_mode(Mode.POS_VEL, 1000)
             except CallError as e:
                 print(f"[{self.name}/mode_pos_vel/{jc.name}] {e}")
                 ok = False
@@ -375,7 +401,8 @@ class JointGroup:
         ok = True
         for jc in self._jcfgs:
             try:
-                self._mm[jc.name].ensure_mode(Mode.VEL, 1000)
+                with self._command():
+                    self._mm[jc.name].ensure_mode(Mode.VEL, 1000)
             except CallError as e:
                 print(f"[{self.name}/mode_vel/{jc.name}] {e}")
                 ok = False
@@ -404,17 +431,18 @@ class JointGroup:
         if kd is None:
             kd = self._mit_kd
 
-        for i, jc in enumerate(self._jcfgs):
-            try:
-                self._mm[jc.name].send_mit(
-                    float(pos[i]),
-                    float(vel[i]),
-                    float(kp[i]),
-                    float(kd[i]),
-                    float(tau[i]),
-                )
-            except CallError:
-                pass
+        with self._command():
+            for i, jc in enumerate(self._jcfgs):
+                try:
+                    self._mm[jc.name].send_mit(
+                        float(pos[i]),
+                        float(vel[i]),
+                        float(kp[i]),
+                        float(kd[i]),
+                        float(tau[i]),
+                    )
+                except CallError:
+                    pass
 
     # ── POS_VEL 发送 ───────────────────────────────────────────────────
 
@@ -427,24 +455,26 @@ class JointGroup:
         if vlim is None:
             vlim = self._pv_vlim
         vlim = np.asarray(vlim, dtype=np.float64).reshape(-1)
-        for i in range(min(len(pos), len(vlim))):
-            try:
-                self._mm[self._jcfgs[i].name].send_pos_vel(
-                    float(pos[i]),
-                    float(vlim[i]),
-                )
-            except CallError:
-                pass
+        with self._command():
+            for i in range(min(len(pos), len(vlim))):
+                try:
+                    self._mm[self._jcfgs[i].name].send_pos_vel(
+                        float(pos[i]),
+                        float(vlim[i]),
+                    )
+                except CallError:
+                    pass
 
     # ── VEL 发送 ───────────────────────────────────────────────────────
 
     def send_vel(self, vel: np.ndarray) -> None:
         vel = np.asarray(vel, dtype=np.float64).reshape(-1)
-        for i in range(min(len(vel), self.num_joints)):
-            try:
-                self._mm[self._jcfgs[i].name].send_vel(float(vel[i]))
-            except CallError:
-                pass
+        with self._command():
+            for i in range(min(len(vel), self.num_joints)):
+                try:
+                    self._mm[self._jcfgs[i].name].send_vel(float(vel[i]))
+                except CallError:
+                    pass
 
     # ── 状态读取 ───────────────────────────────────────────────────────
 
@@ -603,14 +633,38 @@ class RebotArm:
         self._ctrl_rate: float = self._rate
         self._connected: bool = False
 
+        self._protection = None
+        if any(j.vendor in ("damiao", "robstride") for j in self._all_joints):
+            self._protection = TemperatureProtection(
+                self._all_joints, self._motor_map, cfg["temperatures"], self._stop_for_temperature,
+            )
         self._build_groups()
 
     def connect(self) -> None:
         """连接总线、注册电机。模式切换需在 connect 后调用。"""
         if self._connected:
             return
-        self._setup_motors()
-        self._connected = True
+        try:
+            self._setup_motors()
+            if self._protection:
+                self._protection.start()
+            self._connected = True
+        except BaseException:
+            if self._protection:
+                self._protection.close()
+            for ctrl in self._ctrl_map.values():
+                ctrl.close()
+            self._ctrl_map.clear()
+            self._motor_map.clear()
+            raise
+
+    def _stop_for_temperature(self):
+        self._running = False
+
+    @property
+    def temperature_stop_reason(self) -> str | None:
+        """Latched protection reason for this connection, or None."""
+        return self._protection.reason if self._protection else None
 
     def _make_controller(self, vendor: str) -> Controller:
         if self._channel.startswith("/dev/tty"):
@@ -646,6 +700,7 @@ class RebotArm:
                 all_joints=self._all_joints,
                 motor_map=self._motor_map,
                 ctrl_map=self._ctrl_map,
+                protection=self._protection,
             )
             self._groups[gname] = g
         if "gripper" not in self._groups:
@@ -713,11 +768,19 @@ class RebotArm:
             all_joints=self._all_joints,
             motor_map=self._motor_map,
             ctrl_map=self._ctrl_map,
+            protection=self._protection,
         )
         self._groups[name] = g
         return g
 
     # ── 全局使能 / 失能 ────────────────────────────────────────────────
+
+    def enable_joint(self, name: str) -> None:
+        motor = self._motor_map[name]
+        with self._protection.command() if self._protection else nullcontext():
+            if self._protection:
+                self._protection.before_enable([name])
+            motor.enable()
 
     def enable_all(self) -> None:
         for g in self._groups.values():
@@ -749,7 +812,8 @@ class RebotArm:
                     break
                 time.sleep(poll_interval)
             try:
-                self._motor_map[jc.name].set_zero_position()
+                with self._protection.command() if self._protection else nullcontext():
+                    self._motor_map[jc.name].set_zero_position()
             except CallError as e:
                 print(f"[set_zero] {jc.name}: {e}")
             time.sleep(0.1)
@@ -803,6 +867,8 @@ class RebotArm:
         if not self._connected:
             return
         self.stop_control_loop()
+        if self._protection:
+            self._protection.close()
         self.disable_all()
         time.sleep(0.5)
         for ctrl in self._ctrl_map.values():
@@ -823,24 +889,7 @@ class RebotArm:
     ) -> None:
         self.disconnect()
         time.sleep(init_delay)
-        for vendor in set(j.vendor for j in self._all_joints):
-            self._ctrl_map[vendor] = self._make_controller(vendor)
-        self._motor_map.clear()
-        for jc in self._all_joints:
-            ctrl = self._ctrl_map[jc.vendor]
-            if jc.vendor == "damiao":
-                mot = ctrl.add_damiao_motor(jc.motor_id, jc.feedback_id, jc.model)
-            elif jc.vendor == "robstride":
-                mot = ctrl.add_robstride_motor(jc.motor_id, jc.feedback_id, jc.model)
-            elif jc.vendor == "myactuator":
-                mot = ctrl.add_myactuator_motor(jc.motor_id, jc.feedback_id, jc.model)
-            elif jc.vendor == "hightorque":
-                mot = ctrl.add_hightorque_motor(jc.motor_id, jc.feedback_id, jc.model)
-            else:
-                raise ValueError(f"Unsupported vendor: {jc.vendor}")
-            self._motor_map[jc.name] = mot
-            time.sleep(0.05)
-        self._build_groups()
+        self.connect()
         time.sleep(post_setup_delay)
         print("[reconnect] 控制器和电机已重新初始化")
 
@@ -851,17 +900,18 @@ class RebotArm:
         control_fn: Callable[["RebotArm", float], None],
         rate: Optional[float] = None,
     ) -> None:
-        if self.control_loop_active:
-            raise RuntimeError("控制循环已在运行，请先调用 stop_control_loop()")
-        self._running = True
-        self._ctrl_rate = rate if rate is not None else self._rate
-        self._ctrl_fn = control_fn
-        self._ctrl_thread = threading.Thread(
-            target=self._control_loop_impl,
-            name="rebotarm-control-loop",
-            daemon=True,
-        )
-        self._ctrl_thread.start()
+        with self._protection.command() if self._protection else nullcontext():
+            if self.control_loop_active:
+                raise RuntimeError("控制循环已在运行，请先调用 stop_control_loop()")
+            self._running = True
+            self._ctrl_rate = rate if rate is not None else self._rate
+            self._ctrl_fn = control_fn
+            self._ctrl_thread = threading.Thread(
+                target=self._control_loop_impl,
+                name="rebotarm-control-loop",
+                daemon=True,
+            )
+            self._ctrl_thread.start()
 
     def _control_loop_impl(self) -> None:
         dt = 1.0 / self._ctrl_rate
@@ -880,7 +930,7 @@ class RebotArm:
     def stop_control_loop(self) -> None:
         self._running = False
         t = getattr(self, "_ctrl_thread", None)
-        if t is not None and t.is_alive():
+        if t is not None and t is not threading.current_thread() and t.is_alive():
             t.join(timeout=5.0)
 
     # ── 上下文管理器 ───────────────────────────────────────────────────────
