@@ -73,7 +73,7 @@ class Panel:
 
 
 @contextmanager
-def open_panel(initial, ceiling, mode, joint_enabled):
+def open_panel(initial, ceiling, mode, joint_enabled, *, joint_toggle=True):
     parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
     with parent, child:
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(child.fileno())],
@@ -83,7 +83,7 @@ def open_panel(initial, ceiling, mode, joint_enabled):
         try:
             parent.settimeout(10.)
             panel.send(dict(initial=initial.fields(), ceiling=ceiling.tolist(), mode=mode,
-                            joints=joint_enabled))
+                            joints=joint_enabled, joint_toggle=joint_toggle))
             try:
                 ready = panel.read()
             except OSError as exc:
@@ -135,7 +135,7 @@ def window(channel):
             row, col = 4 + i - 12, 1
         field = ttk.Entry(form, textvariable=value, width=7)
         field.grid(row=row, column=col, padx=2, pady=3)
-        if i in (13, 14) and not config["joints"]:
+        if i in (13, 14) and not config["joint_toggle"]:
             field.state(["disabled"])
     for row, label in enumerate(("末端刚度", "固定阻尼", "mass 阻尼比", "关节刚度", "关节阻尼", "附加力矩限幅"), 2):
         ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8))
@@ -179,7 +179,13 @@ def window(channel):
         button.grid(row=0, column=col, padx=(0, 8))
         button.state(["disabled"])
         buttons.append(button)
-    ttk.Button(actions, text="回零并退出", command=root.destroy).grid(row=0, column=2)
+    joint_action = tk.StringVar(value="关闭六轴关节弹簧" if config["joints"] else "开启六轴关节弹簧")
+    if config["joint_toggle"]:
+        joint_button = ttk.Button(actions, textvariable=joint_action, command=lambda: submit("toggle_joints"))
+        joint_button.grid(row=0, column=2, padx=(0, 8))
+        joint_button.state(["disabled"])
+        buttons.append(joint_button)
+    ttk.Button(actions, text="回零并退出", command=root.destroy).grid(row=0, column=3)
     ttk.Label(frame, textvariable=note).grid(sticky="w", pady=(8, 0))
 
     def fmt(values):
@@ -216,8 +222,10 @@ def window(channel):
                           + f"\njoint3 总指令 {s['joint3_command']:+.2f} N·m    驱动反馈 {feedback_text}")
             summary = (f"生效末端刚度   {fmt(p[:6])}\n生效末端阻尼   {fmt(s['active_d'])}\n"
                        f"mass 阻尼比 {p[12]:.3g}")
-            if config["joints"]:
-                summary += f"    关节刚度 {p[13]:.3g}    关节阻尼 {p[14]:.3g}"
+            if config["joint_toggle"]:
+                joint_action.set("关闭六轴关节弹簧" if s["joints"] else "开启六轴关节弹簧")
+                weight = s["joint_weight"]
+                summary += f"    生效关节刚度 {p[13]*weight:.3g}    关节阻尼 {p[14]*weight:.3g}"
             live.set(summary)
             if pending and s["ack"] >= pending:
                 pending = 0

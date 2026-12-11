@@ -323,6 +323,42 @@ class ExampleStartupTests(TestCase):
         np.testing.assert_allclose(actual[2], spring)
         np.testing.assert_allclose(actual[[0, 3, 4]], 0., atol=1e-12)
 
+    def test_ui_joint_switch_ramps_at_rest_and_keeps_original_reference(self):
+        self.args.ui = self.args.joint_impedance = True
+        self.args.ui_torque_max = 1.5
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        panel = Mock()
+        toggle = {"action": "toggle_joints"}
+        events = iter([None, "move", dict(toggle, id=1), dict(toggle, id=2), *([None] * 55),
+                       dict(toggle, id=3), *([None] * 55)])
+
+        def read():
+            event = next(events, "close")
+            if event == "move":
+                self.q[0] += .01
+                return None
+            if event == "close":
+                raise ConnectionError("closed")
+            return event
+
+        panel.read.side_effect = read
+        with patch.object(ab, "open_panel", return_value=nullcontext(panel)), \
+                patch.object(ab, "read_drag_command", return_value=None), patch.object(ab, "safe_home_after_drag"), \
+                patch.object(ab.pin, "computeFrameJacobian", return_value=np.zeros((6, 6))):
+            ab.run(*self.run_args)
+        with self.csv.open() as stream:
+            rows = list(csv.DictReader(stream))
+        k = np.array([float(row["joint_stiffness"]) for row in rows])
+        self.assertEqual(k[1], ab.JOINT_STIFFNESS)  # Switch while moving is rejected.
+        self.assertTrue(0 < k[2] < k[1])
+        self.assertEqual(k[57], 0.)
+        self.assertTrue(0 < k[58] < k[-1])
+        self.assertEqual(k[-1], ab.JOINT_STIFFNESS)
+        self.assertEqual(float(rows[57]["task_joint1_nm"]), 0.)
+        self.assertAlmostEqual(float(rows[-1]["task_joint1_nm"]), -.01 * k[-1])
+        self.assertGreater(float(rows[-1]["position_error_mm"]), 0.)
+        self.assertEqual(rows[-1]["position_error_mm"], rows[57]["position_error_mm"])
+
     def test_ui_edits_apply_at_rest_ramp_and_log_the_actual_settings(self):
         self.args.ui = self.args.joint_impedance = True
         self.args.ui_torque_max = ab.MAX_UI_TORQUE_LIMIT

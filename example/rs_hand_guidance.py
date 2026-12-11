@@ -343,6 +343,8 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
     enabled = not supporting
     reference = None
     joint_reference = None
+    joint_enabled = args.joint_impedance
+    joint_weight = float(joint_enabled)
     label = "阻尼"
     damping_mode = args.damping_mode
     if args.stiffness is not None:
@@ -354,8 +356,8 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
         message = "停稳后可应用参数，松手时可点击标记。"
         last_display = -1.
         reference = tool_pose(model, data, frame_id, pad_q_for_model(model, previous_q))
-        if args.joint_impedance:
-            joint_reference = np.maximum(previous_q, model.lowerPositionLimit[:len(previous_q)])
+        joint_reference = np.maximum(previous_q, model.lowerPositionLimit[:len(previous_q)])
+        if joint_enabled:
             label = "末端及六关节阻抗"
         print("已将当前末端位置和姿态设为弹簧参考。", flush=True)
         print(f"当前阻尼 {damping_mode}。停稳后输入 fixed 或 mass 可在同一弹簧点切换阻尼。"
@@ -434,6 +436,13 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
                     message = "已接受参数 · 增益在 1 秒内过渡到设定值"
                 except (ValueError, TypeError, KeyError) as exc:
                     message = f"未应用 · {exc}"
+        elif command == "toggle_joints" and request is not None and joint_reference is not None:
+            if not enabled or np.any(twist) or joint_speed > .03:
+                message = "请在阻抗 ON 且停稳后切换六轴关节弹簧"
+            else:
+                joint_enabled = not joint_enabled
+                label = "末端及六关节阻抗" if joint_enabled else "阻抗"
+                message = f"六轴关节弹簧{'开启' if joint_enabled else '关闭'}，力矩在 1 秒内过渡"
         elif reference is not None and command in ("fixed", "mass"):
             if not enabled or np.any(twist) or joint_speed > .03:
                 print("请在阻抗 ON 且停稳时切换阻尼。", flush=True)
@@ -472,8 +481,9 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
             task_torque = damping_torque_from_twist(jac, twist, gains, args.torque_limit)
         else:
             joint_torque = None
-            if joint_reference is not None:
-                joint_torque = tuning.joint_k * (joint_reference - q) - tuning.joint_d * qd
+            joint_weight += np.clip(float(joint_enabled) - joint_weight, -dt, dt)
+            if joint_reference is not None and joint_weight > 0.:
+                joint_torque = joint_weight * (tuning.joint_k * (joint_reference - q) - tuning.joint_d * qd)
             active_gains = tuning.gains
             if damping_mode == "mass":
                 try:
@@ -508,6 +518,7 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
                                   mode=damping_mode, mm=position_mm, deg=angle_deg, speed=speed,
                                   torque=peak_torque, limited=bool(at_limit), values=tuning.fields(),
                                   active_d=applied_d.tolist(), ack=ack, message=message,
+                                  joints=joint_enabled, joint_weight=joint_weight,
                                   joint3_command=tau[2], joint3_feedback=measured)
                 except OSError as exc:
                     raise HomeRequested("与调参窗口的连接已关闭") from exc
@@ -518,8 +529,8 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
                                         *error, *task_torque, elevation, ref_elevation, *q, *(tau - task_torque),
                                         qd[1], brake_delta, int(supporting), damping_mode,
                                         *applied_d, int(release_mark), *tuning.stiffness, tuning.ratio,
-                                        tuning.joint_k if joint_reference is not None else 0.,
-                                        tuning.joint_d if joint_reference is not None else 0., *tuning.gains,
+                                        tuning.joint_k * joint_weight,
+                                        tuning.joint_d * joint_weight, *tuning.gains,
                                         tau[2], measured, j3.feedback_age_s, j3.feedback_sequence,
                                         ",".join(position_check.rechecked)))
             except OSError as error:
@@ -758,14 +769,14 @@ def run(args, cfg, model, frame_id, joints, output):
                 print(f"写入阻抗退出记录失败：{error}", file=sys.stderr)
 
 
-def main(*, description=__doc__, **defaults):
+def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQUE_LIMIT, **defaults):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--impedance", action="store_true", help="手动拖动时增加末端位姿弹簧和阻尼")
     parser.add_argument("--ui", action="store_true", help="在现场桌面打开阻抗调参窗口")
     parser.add_argument("--damping-mode", choices=("fixed", "mass"),
                         help="阻抗启动时选择固定阻尼或末端等效质量阻尼")
     parser.add_argument("--damping-ratio", type=float, help="等效质量模式的目标阻尼比")
-    parser.add_argument("--joint-impedance", action="store_true", help="开启末端阻抗并叠加 joint1 至 joint6 各自的弹簧和阻尼")
+    parser.add_argument("--joint-impedance", action=argparse.BooleanOptionalAction, default=False, help="开启末端阻抗并叠加 joint1 至 joint6 各自的弹簧和阻尼")
     parser.add_argument("--identified-dynamics", nargs="?", type=Path, const=DEFAULT_RS_IDENTIFICATION,
                         metavar="YAML", help="使用内置 RS 辨识模型，或指定上游导出的 joint_dynamics.yaml")
     parser.add_argument("--stiffness", nargs=6, type=float, metavar=("KX", "KY", "KZ", "KRX", "KRY", "KRZ"),
@@ -773,7 +784,7 @@ def main(*, description=__doc__, **defaults):
     parser.add_argument("--channel", help="覆盖 RS YAML 中的 CAN 接口")
     parser.add_argument("--gains", nargs=6, type=float, default=DEFAULT_GAINS,
                         metavar=("DX", "DY", "DZ", "DRX", "DRY", "DRZ"))
-    parser.add_argument("--torque-limit", type=float, help=f"末端控制附加力矩限幅，阻抗默认 {DEFAULT_IMPEDANCE_TORQUE_LIMIT:.2f} N·m，阻尼默认 0.25 N·m；在 UI 模式下指定可调最高值")
+    parser.add_argument("--torque-limit", type=float, help=f"末端控制附加力矩限幅，阻抗默认 {default_impedance_limit:.2f} N·m，阻尼默认 0.25 N·m；在 UI 模式下指定可调最高值")
     parser.add_argument("--output", type=Path, help="CSV 文件路径，默认写入 logs/")
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--preflight", action="store_true", help="连接 CAN，只读检查六轴位置和关节限位")
@@ -795,9 +806,9 @@ def main(*, description=__doc__, **defaults):
         args.ui_torque_max = MAX_UI_TORQUE_LIMIT if args.torque_limit is None else args.torque_limit
         if not 0 < args.ui_torque_max <= MAX_UI_TORQUE_LIMIT:
             parser.error(f"--ui 的 --torque-limit 须大于 0 且不超过 {MAX_UI_TORQUE_LIMIT:.2f} N·m")
-        args.torque_limit = min(DEFAULT_IMPEDANCE_TORQUE_LIMIT, args.ui_torque_max)
+        args.torque_limit = min(default_impedance_limit, args.ui_torque_max)
     if args.torque_limit is None:
-        args.torque_limit = DEFAULT_IMPEDANCE_TORQUE_LIMIT if args.impedance else .25
+        args.torque_limit = default_impedance_limit if args.impedance else .25
     if args.impedance:
         print(f"启动阻尼 {args.damping_mode} · mass 阻尼比 {args.damping_ratio:g} · 各轴阻尼上限为固定增益的 2 倍")
         if args.stiffness is None:
