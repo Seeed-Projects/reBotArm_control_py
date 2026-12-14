@@ -10,7 +10,7 @@ Comparing (A, phi) against the model's gravity profile gives:
   - the effective mass*g*lever error (A mismatch)
 
 Safety: PD in command at all times (kp bounded), velocity abort via
-finite-difference of mechPos (mechVel 0x701A scale unverified — logged only),
+finite-difference of mechPos (mechVel is logged for comparison only),
 torque implicit bound kp*err_max, freeze-not-drop on abort.
 
 Usage: .demo/bin/python pd_sweep_id.py --joint joint3 --range 2.2 --speed 0.12
@@ -28,7 +28,7 @@ import pinocchio as pin
 from motorbridge import Controller, Mode
 
 VENDOR_URDF = str(Path(__file__).resolve().parents[2] / "urdf/RS/urdf/ReBot_Arm_RS.urdf")
-MECH_POS, MECH_VEL = 0x7019, 0x701A
+MECH_POS, MECH_VEL = 0x7019, 0x701B
 MODELS = ["rs-06", "rs-06", "rs-06", "rs-00", "rs-00", "rs-00"]
 JOINTS = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
 
@@ -216,4 +216,4 @@ v_fd = np.array([x["vel_fd"] for x in s]); v_pa = np.array([x["vel_param"] for x
 mask = np.abs(v_fd) > 0.03
 if mask.sum() > 10:
     ratio = np.median(v_pa[mask] / v_fd[mask])
-    print(f"  mechVel(0x701A)/dq_dt median ratio = {ratio:+.2f}  (1.0 => rad/s)")
+    print(f"  mechVel(0x{MECH_VEL:04X})/dq_dt median ratio = {ratio:+.2f}")
