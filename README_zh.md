@@ -43,36 +43,35 @@
 
 ### RS 手动拖动和弹簧回位示例
 
-两个入口使用 RS 空夹爪辨识模型和 motorbridge 0.6.1。默认 CAN 接口为 `can0`，可用 `--channel` 指定。预检连续读取约 1 秒六轴反馈，检查漂移和关节限位。请在现场终端托稳手臂、留出回零空间，选择其中一个案例运行。
+两个入口使用 RS 空夹爪辨识模型和 motorbridge 0.6.1。默认 CAN 接口为 `can0`，可用 `--channel` 指定。可直接启动，无需先运行预检。可选的 `--preflight` 只读取约 1 秒的反馈并显示角度峰峰值和重力前馈，不使能电机。请在现场终端托稳手臂、留出回零空间，选择其中一个案例运行。
 
-**示例 11 · 手动拖动**。沿同一方向慢推、快推、停住，体验末端阻尼随速度的变化。停稳后输入 `off` 体验纯重力补偿，输入 `on` 恢复阻尼。每个关节的附加阻尼力矩默认限幅 0.25 N·m。
+**两个案例就绪后默认 OFF，电机已使能，正常拖动范围内仅做重力补偿。** 停稳后点击“应用参数”可以预设参数，控制仍保持 OFF。点击“开启阻尼”或“开启阻抗”后才施加相应的附加力矩。关闭窗口或点击“回零并退出”会请求回零。两个案例默认打开调参窗口。加 `--no-ui` 可仅在终端使用 `on`、`off` 和 `q`。如希望就绪后直接开启附加控制，可加 `--start-on`。
+
+**示例 11 · 手动拖动**。先体验纯重力补偿，停稳后点击“开启阻尼”。沿同一方向慢推、快推、停住，对比阻力变化。窗口可调六个方向的阻尼和每个关节的附加力矩限幅，显示末端线速度、角速度、实际阻尼增益和限幅状态。限幅默认 0.25 N·m，窗口最高 1.50 N·m，可用 `--torque-limit` 降低可调上限。
 
 ```bash
-.venv/bin/python example/11_rs_hand_guided_damping.py --preflight && \
 .venv/bin/python example/11_rs_hand_guided_damping.py
 ```
 
-**示例 12 · 弹簧回位**。就绪时记录末端位姿。轻推末端后撤去推力，在窗口观察位置偏差、姿态偏差和力矩限幅。默认使用末端等效质量阻尼，阻尼比 0.8，平移刚度为 55/50/55 N/m，旋转刚度为每轴 3 N·m/rad。附加力矩限幅从每关节 1.50 N·m 启动。也可以在终端运行时省略 `--ui`。
+**示例 12 · 弹簧回位**。拖到希望回位的位置，停稳后点击“开启阻抗”，记录此时的末端位姿。轻推末端后撤去推力，在窗口观察位置偏差、姿态偏差和力矩限幅。默认使用末端等效质量阻尼，阻尼比 0.8，平移刚度为 55/50/55 N/m，旋转刚度为每轴 3 N·m/rad。附加力矩限幅从每关节 1.50 N·m 启动。
 
 ```bash
-.venv/bin/python example/12_rs_cartesian_impedance.py --preflight && \
-.venv/bin/python example/12_rs_cartesian_impedance.py --ui
+.venv/bin/python example/12_rs_cartesian_impedance.py
 ```
 
-示例 12 默认叠加六关节回拉。停稳后可点击 UI 的“关闭六轴关节弹簧”或“开启六轴关节弹簧”，沿用同一参考，关节回拉力矩在 1 秒内平滑切换。也可用 `--no-joint-impedance` 启动纯末端阻抗。可以在 UI 点击“标记松手”，或在终端输入 `release`，之后在 CSV 中对比回程。两个案例都支持 `--dry-run` 离线检查配置，拖动中输入 `q` 请求回零退出。
+示例 12 开启阻抗时默认叠加六关节回拉。阻抗 ON 且停稳后可点击 UI 的“关闭六轴关节弹簧”或“开启六轴关节弹簧”，沿用同一参考，关节回拉力矩在 1 秒内平滑切换。也可用 `--no-joint-impedance` 启动纯末端阻抗。可以在 UI 点击“标记松手”，或在终端输入 `release`，之后在 CSV 中对比回程。两个案例都支持 `--dry-run` 离线检查配置，拖动中输入 `q` 请求回零退出。
 
 ### RS 重力补偿手动拖动
 
 手动拖动模式对 joint2、joint3 的零位反馈各留 0.2° 容差，启动目标下限为 0°。在现场 Linux 终端运行。先支撑好机械臂，确认退出或失能时能承接重量。
 
 ```bash
-.venv/bin/python example/11_rs_hand_guided_damping.py --preflight
-.venv/bin/python example/11_rs_hand_guided_damping.py
+.venv/bin/python example/11_rs_hand_guided_damping.py --no-ui
 ```
 
-看到“手动拖动已就绪”后，从末端手柄沿同一方向慢慢移动，再稍微加快，最后停住。默认开启阻尼，终端每半秒显示末端线速度、角速度、这段时间内的关节峰值速度和当前最大的附加关节阻尼指令。默认平移阻尼为每轴 8 N·s/m，旋转阻尼为每轴 0.5 N·m·s/rad，附加阻尼力矩上限为 0.25 N·m。达到限幅后，继续加速的阻力增幅会减小。
+看到“手动拖动已就绪”后，停稳并输入 `on` 回车开启阻尼。握住末端手柄沿同一方向慢慢移动，再稍微加快，最后停住。终端每半秒显示末端线速度、角速度、这段时间内的关节峰值速度和当前最大的附加关节阻尼指令。默认平移阻尼为每轴 8 N·s/m，旋转阻尼为每轴 0.5 N·m·s/rad，附加阻尼力矩上限为 0.25 N·m。达到限幅后，继续加速的阻力增幅会减小。
 
-拖动时六轴 MIT 的位置和速度增益均为零，六轴持续施加模型重力补偿。为抑制静止时的编码器噪声，平移和旋转阻尼分别设有 0.004 m/s 和 0.025 rad/s 的速度死区。停稳后可输入 `off` 或 `on` 再回车，在相同姿态比较手感。摩擦、负载和重力模型误差仍会影响手感，手臂可能下沉，请保持支撑。快速拖动时继续计算重力补偿和限幅后的阻尼。电机故障、反馈无效或过期、重力前馈自身超限时，程序中止并尝试失能。
+拖动时六轴 MIT 的位置和速度增益均为零，六轴持续施加模型重力补偿。为抑制静止时的编码器噪声，平移和旋转阻尼分别设有 0.004 m/s 和 0.025 rad/s 的速度死区。停稳后可输入 `off` 或 `on` 再回车，在相同姿态比较手感。摩擦、负载和重力模型误差仍会影响手感，手臂可能下沉，请保持支撑。阻尼 ON 时，快速拖动会继续计算重力补偿和限幅后的阻尼。电机故障、反馈无效或过期、重力前馈自身超限时，程序中止并尝试失能。
 
 正常退出前请清空回零路径，并在零位准备好支撑。输入 `q` 回车或按一次 Ctrl+C，程序会从当前实测姿态恢复位置保持，带重力补偿沿五次平滑轨迹将六轴移至已标定的 0°。六轴实测误差都在 0.5° 内持续 0.5 秒后，终端提示托稳或放上支架。程序继续保持零位 3 秒，再用 2 秒将重力前馈、位置增益和速度增益逐步降至零，随后失能。卸力时若检测到任一轴偏离零位超过 0.5° 或速度超过 0.03 rad/s，会在保护范围内渐增支撑，等重新停稳 3 秒后再卸力。回零或卸力途中再次按 Ctrl+C 会中止并尝试失能。
 
@@ -80,16 +79,15 @@
 
 ### RS 笛卡尔阻抗
 
-在现场终端运行，预检通过后进入重力补偿下的六轴末端弹簧–阻尼模式：
+在现场终端启动示例 12，停稳后输入 `on` 开启阻抗。
 
 ```bash
-.venv/bin/python example/12_rs_cartesian_impedance.py --preflight && \
-.venv/bin/python example/12_rs_cartesian_impedance.py
+.venv/bin/python example/12_rs_cartesian_impedance.py --no-ui
 ```
 
-请托稳手臂。六轴使能和随后 1 秒建立关节保持及重力补偿期间，任一关节偏移超过 0.5° 会中止启动。随后程序维持完整重力补偿，用 0.5 秒将关节位置和速度增益降至零。这段释放过程允许手臂在关节限位内移动，结束后以实测末端位姿作为弹簧参考。
+请托稳手臂直至就绪。示例 11、12 在切换模式后读取一次当前姿态，六轴使能后根据实时位置用 1 秒渐入重力补偿。启动时不等待静止，也不按相对初始姿态的累计偏移中止。示例 12 在渐入期间使用使能后的实测位置建立关节保持，再用 0.5 秒将位置和速度增益降至零，释放结束后默认进入纯重力补偿。
 
-启动完成时记录手柄的实测位置和朝向。看到“手动拖动已就绪”后，握住手柄，缓慢移开一小段并停住，偏离参考位置或朝向时仍有恢复力。回到参考位姿并停稳时，弹簧和阻尼指令都趋近零。示例 12 默认平移刚度为 55/50/55 N/m，旋转刚度为每轴 3 N·m/rad，可用 `--stiffness KX KY KZ KRX KRY KRZ` 调整。阻尼沿用 `--gains`。六轴增益均按基座方向表达，参考点为工具原点。弹簧与阻尼叠加并映射到关节后共同受 `--torque-limit` 限制（RS 案例 12 默认 1.50 N·m），最后再叠加重力补偿。
+开启阻抗时记录手柄的实测位置和朝向。阻抗 ON 后，握住手柄，缓慢移开一小段并停住，偏离参考位置或朝向时仍有恢复力。回到参考位姿并停稳时，弹簧和阻尼指令都趋近零。示例 12 默认平移刚度为 55/50/55 N/m，旋转刚度为每轴 3 N·m/rad，可用 `--stiffness KX KY KZ KRX KRY KRZ` 调整。阻尼沿用 `--gains`。六轴增益均按基座方向表达，参考点为工具原点。弹簧与阻尼叠加并映射到关节后共同受 `--torque-limit` 限制（RS 案例 12 默认 1.50 N·m），最后再叠加重力补偿。
 
 **比较松手后的回位**。示例 12 默认使用等效质量阻尼。阻抗 ON 且停稳时，在终端输入 `mass` 或 `fixed` 并回车，即可在同一参考位姿、刚度和力矩上限下切换。两次沿相同方向移开相近的距离和角度，撤去手上的推力并保持可随时托住。有同伴操作终端时，可让其在每次松手时输入 `release` 回车，在 CSV 对应行标记 `release_mark=1`。按 `damping_mode` 分组，对比松手 2 秒后的位置和姿态误差、过冲以及是否持续限幅。`off` 后再 `on` 会重设弹簧点。
 
@@ -106,27 +104,39 @@
 在连接机械臂的 Linux 图形桌面，打开交互终端运行下面的命令，即可边拖动边查看偏差、速度、力矩和限幅状态。
 
 ```bash
-.venv/bin/python example/12_rs_cartesian_impedance.py --joint-impedance --identified-dynamics --preflight && \
-.venv/bin/python example/12_rs_cartesian_impedance.py --joint-impedance --identified-dynamics --ui
+.venv/bin/python example/12_rs_cartesian_impedance.py --joint-impedance
 ```
 
-调参窗口使用 Python 的 Tkinter。进入阻抗 ON、停稳后，编辑各轴末端刚度和固定阻尼、`mass` 阻尼比或六关节共用的刚度和阻尼，再点击“应用参数”。可以同时选择 `fixed` 或 `mass`。窗口显示控制器确认的模式和实际增益。接受后的数值用 1 秒过渡，沿用同一弹簧点。默认各轴刚度、阻尼和关节增益最多可调到默认值的两倍，阻尼比最多为 2；若启动参数更高，相应上限取启动值。窗口内的“附加力矩限幅”作用于每个关节的附加力矩，启动时为 1.50 N·m，窗口允许设置大于零且最高 1.50 N·m。若用 `--torque-limit` 指定更低的 UI 最高值，启动限幅也取该值。停稳并点击“应用参数”后，调低在本控制周期生效，调高在 1 秒内渐变。实时显示和 CSV 的 `torque_limit_nm` 使用当时的生效值，回零前缓停也沿用最后生效的上限。末端阻抗模式 `--impedance --ui` 也可使用此窗口。
+调参窗口使用 Python 的 Tkinter。在 OFF 或 ON 状态下停稳后，编辑各轴末端刚度和固定阻尼、`mass` 阻尼比或六关节共用的刚度和阻尼，再点击“应用参数”。可以同时选择 `fixed` 或 `mass`。窗口显示控制器确认的模式和实际增益。OFF 时直接保存本次会话的设定，ON 时增益用 1 秒过渡，沿用同一弹簧点。默认各轴刚度、阻尼和关节增益最多可调到默认值的两倍，阻尼比最多为 2；若启动参数更高，相应上限取启动值。窗口内的“附加力矩限幅”作用于每个关节的附加力矩，启动时为 1.50 N·m，窗口允许设置大于零且最高 1.50 N·m。若用 `--torque-limit` 指定更低的 UI 最高值，启动限幅也取该值。ON 时停稳并点击“应用参数”后，调低在本控制周期生效，调高在 1 秒内渐变。实时显示和 CSV 的 `torque_limit_nm` 使用当时的生效值，回零前缓停也沿用最后生效的上限。末端阻抗模式 `--impedance` 也可使用此窗口。
 
 松手时点击“标记松手”，CSV 会记录标记和当时生效的参数。关闭窗口或点击“回零并退出”会请求现有回零流程。请托稳并留出回零空间，最终退出结果见终端及同名 `.exit.txt`。
 
 ```bash
-.venv/bin/python example/12_rs_cartesian_impedance.py --joint-impedance --preflight && \
-.venv/bin/python example/12_rs_cartesian_impedance.py --joint-impedance
+.venv/bin/python example/12_rs_cartesian_impedance.py --joint-impedance --no-ui
 ```
 
-`--joint-impedance` 在末端阻抗上叠加 joint1 至 joint6 各自的关节弹簧和阻尼。每轴刚度为 2 N·m/rad，阻尼为 0.08 N·m·s/rad。启动就绪时记录六轴实测角度作为参考，零位附近的参考角取指令限位内的值。保持托住机械臂，轻推肘部或腕部后停住，可以感受朝参考角度的回拉。
+`--joint-impedance` 在末端阻抗上叠加 joint1 至 joint6 各自的关节弹簧和阻尼。每轴刚度为 2 N·m/rad，阻尼为 0.08 N·m·s/rad。开启阻抗时记录六轴实测角度作为参考，零位附近的参考角取指令限位内的值。保持托住机械臂，轻推肘部或腕部后停住，可以感受朝参考角度的回拉。
 
 末端与关节的附加力矩相加后统一限幅，每轴默认上限为 1.50 N·m，再叠加重力补偿。停稳后输入 `off` 同时关闭两种阻抗，重新输入 `on` 同时记录新的末端位姿和关节参考角。`logs/rs_cartesian_impedance_joint_*.csv` 中的 `task_joint*_nm` 记录限幅后的合计附加力矩。
 
 ### RS 辨识模型与重力补偿
 
-示例 11 和 12 默认使用 B601-RS 辨识模型。可用 `--identified-dynamics <YAML>` 指定参数文件。加载器核对六轴关节顺序、轴向、安装位姿和工具帧，沿用本机的关节范围。辨识 URDF 的 `end_link` 已包含固定夹爪的惯性；程序把本地手指锁在模型零位，然后替换六个关节的整组刚体惯性。该模式适用于对应的固定夹爪配置。手拖使用六轴实测角度计算重力前馈，辨识的转子惯量参与质量矩阵计算，摩擦系数保留在导出文件中，当前手拖控制只使用重力前馈。参数来自 [rebot-dynamics-id 的固定版本](https://github.com/pioneer-yolo-12/rebot-dynamics-id/tree/50fda2f058c8c3f3d53c931daa6e83d718d00906/robots/rebot_rs)。
+示例 11 和 12 默认使用本机 B601-RS 空夹爪的 112 姿态静态辨识参数。2026 年 12 月 15 日使用 [hopcan 原脚本](https://github.com/hopcan/Static-Parameter-Identification/tree/ca54cb27a7b0c9f457eae353d1c3b11a05abd41e) 对原 100 个姿态和 J3 漂移区域补采的 12 个姿态做双向平均，再用 robust_wls 分别拟合以下两份参数。参数保存在 `urdf/RS/identified/`，运行时无需原始日志或 hopcan 仓库。更换机械臂、工具或负载后要重新评估补偿效果。
 
-预检会打印当前姿态的六轴重力前馈估计。从启动、拖动到回零、卸力，程序都使用同一组参数。
+| 启动参数 | 重力前馈 |
+|---|---|
+| `--gravity-model static`（默认） | `rs_static_112.npz`，包含一次六轴常值力矩偏置 |
+| `--gravity-model static-no-offset` | `rs_static_112_no_offset.npz`，独立拟合的无偏置版本 |
+| `--gravity-model dynamics` | 原有 `joint_dynamics.yaml` 配套的动力学模型重力项 |
+
+如需只读预检，可在对应命令末尾加 `--preflight`。启动、拖动、正常回零和卸力共用选定的重力模型。停稳后输入 `off` 关闭附加阻尼或阻抗，重力前馈继续生效。两份静态参数均不叠加摩擦前馈。示例 12 的阻抗 CSV 在 `gravity_model` 列记录所选版本。可在不连接 CAN 的情况下比较零位力矩。
+
+```bash
+.venv/bin/python example/11_rs_hand_guided_damping.py --dry-run
+.venv/bin/python example/12_rs_cartesian_impedance.py --gravity-model static-no-offset --dry-run
+.venv/bin/python example/12_rs_cartesian_impedance.py --gravity-model dynamics --dry-run
+```
+
+三种选项均沿用本地关节限位、工具帧及 [rebot-dynamics-id 固定夹爪动力学参数](https://github.com/pioneer-yolo-12/rebot-dynamics-id/tree/50fda2f058c8c3f3d53c931daa6e83d718d00906/robots/rebot_rs) 的质量矩阵和转子惯量，供等效质量阻尼使用。加载器核对六轴关节顺序、轴向、安装位姿和工具帧。旧选项 `--identified-dynamics [YAML]` 沿用指定动力学模型的重力项，与 `--gravity-model` 互斥。
 
 要使用针对另一台 B601-RS 重新辨识的结果，可在上游辨识环境中运行 `rebot-id identify --robot rebot_rs --static-data <双向静态采样.csv> --dynamic-data <动态激励.npz> --out-dir <导出目录>`。保留导出的 URDF 和 YAML 的相对路径，在本示例中传入 `--identified-dynamics <导出目录>/joint_dynamics.yaml`。本示例拖动 CSV 中的重力和附加力矩列是下发指令，拟合本机参数需要独立的力矩观测。

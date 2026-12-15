@@ -27,7 +27,7 @@ class ExampleStartupTests(TestCase):
         self.args = SimpleNamespace(stiffness=None, joint_impedance=False, channel=None,
                                     gains=ab.DEFAULT_GAINS, damping_mode="fixed",
                                     damping_ratio=ab.DEFAULT_DAMPING_RATIO,
-                                    torque_limit=.25, preflight=False)
+                                    torque_limit=.25, preflight=False, start_on=True)
         self.motors = [Mock() for _ in joints]
         for i, motor in enumerate(self.motors):
             motor.robstride_get_param_f32_host_id.side_effect = lambda *args, i=i: self.q[i]
@@ -70,6 +70,43 @@ class ExampleStartupTests(TestCase):
             motor.send_mit.assert_not_called()
             motor.disable.assert_not_called()
         self.assertFalse(self.csv.exists())
+
+    def test_static_gravity_through_impedance_off_home_and_unload(self):
+        _, cfg, native, _, joints, _ = self.run_args
+        model = ab.load_identified_rs_model(native)
+        self.args.gravity_model = "static"
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        self.args.damping_mode = "mass"
+        self.args.joint_impedance = True
+        gravity = ab.load_rs_static_gravity(model)
+        with patch.object(ab, "read_drag_command", side_effect=[None, "off", "q"]), \
+                patch.object(ab, "compute_generalized_gravity", side_effect=AssertionError("model switched")):
+            ab.run(self.args, cfg, model, model.getFrameId("gripper_end"), joints, self.csv, gravity_fn=gravity)
+        with self.csv.open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([row["impedance_on"] for row in rows], ["1", "0"])
+        for row in rows:
+            self.assertEqual(row["gravity_model"], "static")
+            np.testing.assert_allclose([float(row[f"gravity_{j.name}_nm"]) for j in joints],
+                                       gravity(self.initial))
+        np.testing.assert_allclose(self.q, 0., atol=1e-12)
+        np.testing.assert_allclose([m.send_mit.call_args.args[-1] for m in self.motors], 0., atol=1e-12)
+
+    def test_static_gravity_damping_and_preflight(self):
+        _, cfg, native, _, joints, _ = self.run_args
+        model = ab.load_identified_rs_model(native)
+        self.args.gravity_model = "static-no-offset"
+        gravity = Mock(wraps=ab.load_rs_static_gravity(model, "static-no-offset"))
+        self.args.preflight = True
+        ab.run(self.args, cfg, model, model.getFrameId("gripper_end"), joints, self.csv, gravity_fn=gravity)
+        gravity.assert_called_once()
+        for m in self.motors:
+            m.enable.assert_not_called()
+        self.args.preflight = False
+        with patch.object(ab, "read_drag_command", side_effect=[None, "off", "q"]), \
+                patch.object(ab, "safe_home_after_drag"):
+            ab.run(self.args, cfg, model, model.getFrameId("gripper_end"), joints, self.csv, gravity_fn=gravity)
+        np.testing.assert_allclose([m.send_mit.call_args.args[-1] for m in self.motors], gravity(self.initial))
 
     def test_temperature_warning_keeps_hand_guidance_active(self):
         state = self.motors[2].get_state_snapshot.return_value.state
@@ -131,7 +168,7 @@ class ExampleStartupTests(TestCase):
             if takeover.is_set():
                 state.t_mos = 140.
 
-        def normal_home(model, motors, joints, torque_limit):
+        def normal_home(model, motors, joints, torque_limit, *, gravity_fn=None):
             state.t_mos = 125.
             self.assertTrue(takeover.wait(2.))
             # The foreground's next motion frame must be rejected.
@@ -322,6 +359,96 @@ class ExampleStartupTests(TestCase):
         np.testing.assert_allclose(actual[1], spring - ab.JOINT_DAMPING * delta / ab.SAMPLE_PERIOD)
         np.testing.assert_allclose(actual[2], spring)
         np.testing.assert_allclose(actual[[0, 3, 4]], 0., atol=1e-12)
+
+    def test_default_off_and_start_on_for_terminal_and_panel(self):
+        for impedance, limit in ((False, .25), (True, 1.5)):
+            for flags in ([], ["--ui"], ["--no-ui"], ["--start-on"], ["--no-ui", "--start-on"]):
+                with self.subTest(impedance=impedance, flags=flags), \
+                        patch.object(ab.sys, "argv", ["example", "--output", str(self.csv), *flags]), \
+                        patch.object(ab.sys.stdin, "isatty", return_value=True), patch.object(ab, "run") as run:
+                    self.assertEqual(ab.main(impedance=impedance, default_impedance_limit=1.5), 0)
+                    args = run.call_args.args[0]
+                    self.assertEqual(args.ui, "--no-ui" not in flags)
+                    self.assertEqual(args.start_on, "--start-on" in flags)
+                    self.assertEqual(args.torque_limit, limit)
+
+    def test_damping_panel_edits_while_off_and_switches_without_impedance_log(self):
+        self.args.ui = True
+        self.args.start_on = False
+        self.args.ui_torque_max = 1.5
+        panel = Mock()
+        values = [3., 4., 5., .1, .2, .3, .12]
+        apply = dict(action="apply", mode="fixed", values=values)
+        actions = iter([None, None, dict(apply, id=1), dict(action="on", id=2),
+                        "move", dict(action="off", id=3), dict(action="off", id=4)])
+
+        def read():
+            event = next(actions, "close")
+            if event == "move":
+                self.q[0] += .001
+                return None
+            if event == "close":
+                raise ConnectionError("closed")
+            return event
+
+        panel.read.side_effect = read
+        with patch.object(ab, "open_panel", return_value=nullcontext(panel)), \
+                patch.object(ab, "read_drag_command", return_value=None), \
+                patch.object(ab.pin, "computeFrameJacobian", return_value=np.eye(6)), \
+                patch.object(ab, "safe_home_after_drag") as home:
+            ab.run(*self.run_args)
+        home.assert_called_once()
+        self.assertFalse(self.csv.exists())
+        states = [c.kwargs for c in panel.publish.call_args_list if "state" in c.kwargs]
+        self.assertEqual([s["state"] for s in states], ["OFF", "OFF", "ON", "ON", "OFF"])
+        self.assertEqual(states[1]["values"], values)
+        self.assertEqual(states[1]["active_d"], [0.] * 6)
+        self.assertEqual(states[2]["active_d"], values[:6])
+        self.assertIn("停稳", states[3]["message"])
+        self.assertAlmostEqual(states[3]["torque"], .12)
+        self.assertEqual(states[4]["torque"], 0.)
+
+    def test_impedance_panel_first_on_anchors_at_current_pose(self):
+        self.args.ui = self.args.joint_impedance = True
+        self.args.start_on = False
+        self.args.ui_torque_max = 1.5
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        panel = Mock()
+
+        events = iter([None, "move", None, dict(action="on", id=1)])
+
+        def read():
+            event = next(events, "close")
+            if event == "move":
+                self.q[0] += .01
+                return None
+            if event == "close":
+                raise ConnectionError("closed")
+            return event
+
+        panel.read.side_effect = read
+        with patch.object(ab, "open_panel", return_value=nullcontext(panel)), \
+                patch.object(ab, "read_drag_command", return_value=None), \
+                patch.object(ab, "safe_home_after_drag"):
+            ab.run(*self.run_args)
+        with self.csv.open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([r["impedance_on"] for r in rows], ["0", "0", "1"])
+        self.assertGreater(float(rows[1]["position_error_mm"]), 0.)
+        self.assertEqual(float(rows[1]["joint_stiffness"]), 0.)
+        self.assertEqual(float(rows[2]["position_error_mm"]), 0.)
+        self.assertEqual(float(rows[2]["joint_stiffness"]), ab.JOINT_STIFFNESS)
+        np.testing.assert_allclose([float(r["peak_task_nm"]) for r in rows], 0., atol=1e-10)
+
+    def test_damping_panel_bounds_and_gain_ramp(self):
+        initial = ab.initial_tuning(self.args)
+        ceiling = ab.tuning_ceiling(initial, 1.5)
+        target = ab.Tuning.parse([4., 4., 4., .1, .1, .1, .45], ceiling)
+        np.testing.assert_allclose(initial.blend(target, .5).fields(), [6., 6., 6., .3, .3, .3, .35])
+        for invalid in ([0.] * 6 + [.25], [17.] + initial.fields()[1:], [1.] * 16,
+                        [np.nan] * 7, [1.] * 6 + [1.51]):
+            with self.assertRaises(ValueError):
+                ab.Tuning.parse(invalid, ceiling)
 
     def test_ui_joint_switch_ramps_at_rest_and_keeps_original_reference(self):
         self.args.ui = self.args.joint_impedance = True
@@ -682,13 +809,15 @@ class ExampleStartupTests(TestCase):
         for motor in self.motors:
             motor.disable.assert_called_once()
 
-    def test_enable_drift_disables_all_before_applying_gains(self):
+    def test_enable_motion_uses_new_pose_without_a_stillness_wait(self):
+        seen = []
+        self.motors[0].enable.side_effect = lambda: seen.append(
+            (self.now, self.motors[0].robstride_get_param_f32_host_id.call_count))
         self.motors[-1].enable.side_effect = lambda: self.q.__setitem__(0, .15)
-        with self.assertRaisesRegex(RuntimeError, "六轴使能期间：joint1.*偏移"):
+        with patch.object(ab, "hand_guide") as drag, patch.object(ab, "safe_home_after_drag"):
             ab.run(*self.run_args)
-        for motor in self.motors:
-            self.assertTrue(all(call.args[2:] == (0., 0., 0.) for call in motor.send_mit.call_args_list))
-            motor.disable.assert_called_once()
+        self.assertEqual(seen, [(0., 1)])
+        self.assertAlmostEqual(drag.call_args.args[5][0][0], .15)
 
     def test_hand_guide_uses_stable_post_mode_pose_as_enable_reference(self):
         self.motors[-1].ensure_mode.side_effect = lambda *args: self.q.__setitem__(0, .12)
@@ -696,15 +825,40 @@ class ExampleStartupTests(TestCase):
             ab.run(*self.run_args)
         self.motors[0].enable.assert_called_once()
 
-    def test_drift_while_building_gravity_reports_joint_and_cleans_up(self):
-        def sag(target, vel, kp, kd, tau):
-            if abs(tau) > .001:
-                self.q[1] -= .012
-        self.motors[1].send_mit.side_effect = sag
-        with self.assertRaisesRegex(RuntimeError, "重力补偿建立期间.*joint2.*偏移 -0.688°"):
+    def test_joint4_motion_during_gravity_ramp_reaches_both_modes(self):
+        for impedance in (False, True):
+            with self.subTest(impedance=impedance):
+                self.args.stiffness = ab.DEFAULT_STIFFNESS if impedance else None
+                self.q[3] = np.deg2rad(.281)
+                start = self.now
+
+                def sag(target, vel, kp, kd, tau):
+                    if self.now - start >= .63:
+                        self.q[3] = np.deg2rad(.804)
+
+                self.motors[3].send_mit.side_effect = sag
+                with patch.object(ab, "hand_guide") as drag, patch.object(ab, "safe_home_after_drag"):
+                    ab.run(*self.run_args)
+                q, stamp = drag.call_args.args[5]
+                self.assertAlmostEqual(np.degrees(q[3]), .804)
+                self.assertGreaterEqual(stamp - start, ab.HOLD_SECONDS)
+                expected = ab.compute_generalized_gravity(self.run_args[2], q)[3]
+                self.assertAlmostEqual(self.motors[3].send_mit.call_args.args[-1], expected)
+
+    def test_startup_out_of_range_still_disables_all(self):
+        self.motors[-1].enable.side_effect = lambda: self.q.__setitem__(3, 4.)
+        with self.assertRaisesRegex(RuntimeError, "实测位置超出限位.*joint4"):
             ab.run(*self.run_args)
         for motor in self.motors:
             motor.disable.assert_called_once()
+
+    def test_optional_preflight_reports_motion_without_enabling(self):
+        self.args.preflight = True
+        self.motors[3].robstride_get_param_f32_host_id.side_effect = (
+            lambda *_: np.deg2rad(.281 if self.now < .63 else .804))
+        ab.run(*self.run_args)
+        for motor in self.motors:
+            motor.enable.assert_not_called()
 
     def test_invalid_first_gravity_prevents_enable(self):
         with patch.object(ab, "compute_generalized_gravity", return_value=np.full(8, np.inf)):

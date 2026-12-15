@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from reBotArm_control_py.dynamics.identified_rs import DEFAULT_RS_IDENTIFICATION, load_identified_rs_model
+from reBotArm_control_py.dynamics.static_rs import load_rs_static_gravity
 from reBotArm_control_py.kinematics import load_robot_model
 
 
@@ -38,3 +39,30 @@ def test_custom_export_rejects_flipped_axis(tmp_path):
     export.write_text(yaml.safe_dump(cfg))
     with pytest.raises(ValueError, match="joint4"):
         load_identified_rs_model(load_robot_model("urdf/RS/urdf/ReBot_Arm_RS.urdf"), export)
+
+
+@pytest.mark.parametrize("variant, expected", [
+    ("static", [.0059718157, 4.8495039598, 2.9934216968, 1.8712742733, -.0401760520, .0007200497]),
+    ("static-no-offset", [0., 4.7961942912, 3.0549371593, 1.8700356265, -.0396047081, -.0012360259]),
+])
+def test_static_rs_matches_hopcan_at_drift_pose_without_changing_inertia(variant, expected):
+    # Reference from hopcan make_gravity with the corresponding 112-pose file.
+    q = np.radians([1.8, 25., 82., -29.5, 5., -1.45])
+    model = load_identified_rs_model(load_robot_model("urdf/RS/urdf/ReBot_Arm_RS.urdf"))
+    data = model.createData()
+    mass = pin.crba(model, data, q).copy()
+    gravity = load_rs_static_gravity(model, variant)
+    np.testing.assert_allclose(gravity(q), expected, atol=1e-9, rtol=0.)
+    np.testing.assert_array_equal(pin.crba(model, data, q), mass)
+
+
+def test_static_rs_fails_closed_on_wrong_gripper_or_changed_fit(tmp_path, monkeypatch):
+    from reBotArm_control_py.dynamics import static_rs
+
+    native = load_robot_model("urdf/RS/urdf/ReBot_Arm_RS.urdf")
+    with pytest.raises(ValueError, match="六轴"):
+        load_rs_static_gravity(native)
+    monkeypatch.setattr(static_rs, "DEFAULT_RS_IDENTIFICATION", tmp_path / "joint_dynamics.yaml")
+    (tmp_path / "rs_static_112.npz").write_bytes(b"bad data")
+    with pytest.raises(ValueError, match="校验失败"):
+        load_rs_static_gravity(load_identified_rs_model(native))

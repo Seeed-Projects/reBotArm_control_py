@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""RS 手动拖动：辨识模型补偿重力，笛卡尔阻尼随末端速度产生阻力。
+"""RS 手动拖动默认使用空夹爪 112 姿态带偏置重力补偿，笛卡尔阻尼随末端速度产生阻力。
 
-托稳机械臂，先用 --preflight 检查反馈。进入拖动后沿同一方向慢推、快推、
-停住，比较阻力变化。停稳后输入 off 或 on 可比较纯重力补偿和带阻尼的手感。
-输入 q 请求回零退出。
+托稳机械臂，启动后默认打开调参窗口，可调节阻尼和附加力矩限幅。就绪后默认 OFF，仅重力补偿。
+停稳后点击“开启阻尼”或输入 on，再沿同一方向慢推、快推、停住，比较阻力变化。
+输入 off 恢复纯重力补偿。输入 q 或关闭窗口请求回零退出。
 """
 
 import rs_hand_guidance as rs
 
 
 if __name__ == "__main__":
-    raise SystemExit(rs.main(
-        description=__doc__,
-        identified_dynamics=rs.DEFAULT_RS_IDENTIFICATION,
-    ))
+    raise SystemExit(rs.main(description=__doc__))

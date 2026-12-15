@@ -27,6 +27,7 @@ from reBotArm_control_py.controllers.cartesian_damping import (
 )
 from reBotArm_control_py.dynamics import compute_generalized_gravity
 from reBotArm_control_py.dynamics.identified_rs import DEFAULT_RS_IDENTIFICATION, load_identified_rs_model
+from reBotArm_control_py.dynamics.static_rs import STATIC_RS_FITS, load_rs_static_gravity
 from reBotArm_control_py.kinematics import get_arm_joint_count, load_robot_model, pad_q_for_model
 from reBotArm_control_py.trajectory.sampler import TrajProfile, _apply_profile
 
@@ -40,7 +41,7 @@ HOME_ENTRY_MARGIN = np.deg2rad(0.5)
 RECOVERY_SETTLE_SECONDS = .2
 HOME_SUPPORT_SECONDS = 3.
 UNLOAD_SECONDS = 2.
-START_TOLERANCE = np.deg2rad(0.5)
+HOME_TOLERANCE = np.deg2rad(0.5)
 TRACKING_TOLERANCE = np.deg2rad(3.0)
 DEFAULT_GAINS = (8., 8., 8., .5, .5, .5)
 DEFAULT_DAMPING_RATIO = .7
@@ -227,8 +228,9 @@ def checked_hold_position(model, q):
     return hold
 
 
-def checked_feedforward(model, data, q_model, damping, *, dragging=False):
-    gravity = compute_generalized_gravity(model, q_model, data)[:len(damping)]
+def checked_feedforward(model, data, q_model, damping, *, dragging=False, gravity_fn=None):
+    gravity = (compute_generalized_gravity(model, q_model, data)[:len(damping)]
+               if gravity_fn is None else gravity_fn(q_model))
     tau = gravity + damping
     limit = model.effortLimit[:len(tau)]
     if not np.all(np.isfinite(tau) & (np.abs(tau) <= limit)):
@@ -238,32 +240,13 @@ def checked_feedforward(model, data, q_model, damping, *, dragging=False):
     return tau
 
 
-def check_startup_drift(joints, reference, measured, phase):
-    delta = measured - reference
-    i = int(np.argmax(np.abs(delta)))
-    if abs(delta[i]) > START_TOLERANCE:
-        raise RuntimeError(f"{phase}：{joints[i].name} 从 {np.degrees(reference[i]):+.3f}°"
-                           f" 到 {np.degrees(measured[i]):+.3f}°，偏移 {np.degrees(delta[i]):+.3f}°"
-                           f"（允许 {np.degrees(START_TOLERANCE):g}°）")
-
-
-def engage(motors, joints, model, *, impedance=False, panel=None):
+def engage(motors, joints, model, *, impedance=False, panel=None, gravity_fn=None):
     data = model.createData()
     zeros = np.zeros(len(joints))
-    # Mode negotiation may take time. Check for a stable pose after it,
-    # then use the last measured sample as the enable reference.
-    anchor, began = read_positions(motors, joints)
-    checked_hold_position(model, anchor)
-    initial, stamp = anchor, began
-    while stamp - began < .2:
-        time.sleep(SAMPLE_PERIOD)
-        initial, next_stamp = read_positions(motors, joints)
-        if not 0 < next_stamp - stamp <= MAX_SAMPLE_SECONDS:
-            raise RuntimeError("使能前位置采样间隔异常")
-        stamp = next_stamp
-        checked_hold_position(model, initial)
-        check_startup_drift(joints, anchor, initial, "切换模式后、使能前")
-    checked_feedforward(model, data, pad_q_for_model(model, initial), zeros)
+    # Validate one fresh sample after mode negotiation, before enabling any drive.
+    initial, _ = read_positions(motors, joints)
+    check_limits(model, initial, measured=True)
+    checked_feedforward(model, data, pad_q_for_model(model, initial), zeros, gravity_fn=gravity_fn)
     if panel:
         panel.read()  # Detect a closed window before enabling any drive.
     for motor in motors:
@@ -276,35 +259,29 @@ def engage(motors, joints, model, *, impedance=False, panel=None):
     # Refresh the hold target after all drives have enabled. The operator
     # supports the arm while the MIT gains and gravity ramp up together.
     q, started = read_positions(motors, joints, enabled=True)
-    check_startup_drift(joints, initial, q, "六轴使能期间")
-    after_enable = q.copy()
     hold = checked_hold_position(model, q)
+    position_check = DragPositionCheck(model, q, started)
     stamp = started
     release_start = None
     while True:
-        check_limits(model, q, measured=True)
         elapsed = stamp - started
         fraction = min(1., elapsed / HOLD_SECONDS)
         gain_fraction = fraction if impedance else 0.
         finished = fraction >= 1.
-        # During release the arm can settle into the new spring reference.
-        if release_start is None:
-            phase = f"重力补偿建立期间（{elapsed:.2f} s）"
-            check_startup_drift(joints, after_enable, q, phase)
-            check_startup_drift(joints, initial, q, phase + "，相对使能前")
         if impedance and finished:
             if release_start is None:
                 release_start = stamp
             release_elapsed = stamp - release_start
             gain_fraction = max(0., 1. - release_elapsed / IMPEDANCE_RELEASE_SECONDS)
             finished = gain_fraction == 0.
-        tau = checked_feedforward(model, data, pad_q_for_model(model, q), zeros)
+        tau = checked_feedforward(model, data, pad_q_for_model(model, q), zeros, gravity_fn=gravity_fn)
         for motor, joint, target, torque in zip(motors, joints, hold, tau):
             motor.send_mit(float(target), 0., gain_fraction * joint.kp, gain_fraction * joint.kd, fraction * torque)
         if finished:
             return q, stamp
         time.sleep(SAMPLE_PERIOD)
-        q, next_stamp = read_positions(motors, joints, enabled=True)
+        q, next_stamp = read_positions(motors, joints, enabled=True, drag_check=position_check)
+        check_limits(model, q, measured=True)
         if not 0 < next_stamp - stamp <= MAX_SAMPLE_SECONDS:
             raise RuntimeError("启动期间位置采样间隔异常")
         stamp = next_stamp
@@ -320,55 +297,60 @@ def read_drag_command():
 
 
 def initial_tuning(args):
+    if args.stiffness is None:
+        return Tuning(None, np.asarray(args.gains, dtype=float), 0., 0., 0., args.torque_limit)
     return Tuning(np.asarray(args.stiffness, dtype=float), np.asarray(args.gains, dtype=float),
                   args.damping_ratio, JOINT_STIFFNESS, JOINT_DAMPING, args.torque_limit)
 
 
 def tuning_ceiling(initial, torque_max):
-    defaults = [*DEFAULT_STIFFNESS, *DEFAULT_GAINS, 1., JOINT_STIFFNESS, JOINT_DAMPING]
+    defaults = DEFAULT_GAINS if initial.stiffness is None else (
+        *DEFAULT_STIFFNESS, *DEFAULT_GAINS, 1., JOINT_STIFFNESS, JOINT_DAMPING)
     gain_caps = np.maximum(2. * np.asarray(defaults), initial.fields()[:-1])
     return np.append(gain_caps, torque_max)
 
 
-def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_log=None, panel=None):
+def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_log=None, panel=None,
+               *, gravity_fn=None):
     """Gravity plus tool damping or impedance, with zero onboard feedback gains."""
     data = model.createData()
-    gains = np.asarray(args.gains)
     timeout_ms = 30 if args.stiffness is not None else 15
     previous_q, previous_time = initial_sample
     position_check = DragPositionCheck(model, previous_q, previous_time)
     started = previous_time
     lower, upper = position_check.lower, position_check.upper
     supporting = bool(np.any((previous_q < lower) | (previous_q > upper)))
-    enabled = not supporting
+    enabled = args.start_on and not supporting
     reference = None
     joint_reference = None
     joint_enabled = args.joint_impedance
     joint_weight = float(joint_enabled)
     label = "阻尼"
     damping_mode = args.damping_mode
+    tuning = initial_tuning(args)
+    ceiling = tuning_ceiling(tuning, args.ui_torque_max) if panel else None
+    transition = None
+    ack = 0
+    message = ""
+    last_display = -1.
     if args.stiffness is not None:
         label = "阻抗"
-        tuning = initial_tuning(args)
-        ceiling = tuning_ceiling(tuning, args.ui_torque_max) if panel else None
-        transition = None
-        ack = 0
-        message = "停稳后可应用参数，松手时可点击标记。"
-        last_display = -1.
+        # Keep a baseline for the CSV while OFF. Switching ON captures a fresh reference.
         reference = tool_pose(model, data, frame_id, pad_q_for_model(model, previous_q))
         joint_reference = np.maximum(previous_q, model.lowerPositionLimit[:len(previous_q)])
         if joint_enabled:
             label = "末端及六关节阻抗"
-        print("已将当前末端位置和姿态设为弹簧参考。", flush=True)
+        print("已将当前末端位置和姿态设为弹簧参考。" if enabled else
+              "开启阻抗时将以当时的末端位置和姿态为弹簧参考。", flush=True)
         print(f"当前阻尼 {damping_mode}。停稳后输入 fixed 或 mass 可在同一弹簧点切换阻尼。"
               "输入 release 可在日志中标记松手时刻。", flush=True)
     last_print = previous_time - 1.
     peak_joint_speed = 0.
-    ready_state = "越界支撑" if supporting else f"{label} ON"
+    ready_state = "越界支撑" if supporting else (f"{label} ON" if enabled else f"{label} OFF，仅重力补偿")
     print(f"手动拖动已就绪，{ready_state}。静止时输入 off 或 on 并回车。q 回车或 Ctrl+C 将自动回零后失能。", flush=True)
     while True:
         time.sleep(SAMPLE_PERIOD)
-        snapshots = [] if impedance_log is not None else None
+        snapshots = [] if impedance_log is not None or panel is not None else None
         q, stamp = read_positions(motors, joints, enabled=True, timeout_ms=timeout_ms, snapshots=snapshots,
                                   drag_check=position_check)
         dt = stamp - previous_time
@@ -421,19 +403,25 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
                 command = request["action"]
         release_mark = False
         if command == "apply" and request is not None:
-            if not enabled or np.any(twist) or joint_speed > .03:
-                message = "未应用 · 请在阻抗 ON 且停稳后重试"
+            if supporting or np.any(twist) or joint_speed > .03:
+                message = "未应用 · 请在拖动范围内停稳后重试"
             else:
                 try:
                     target = Tuning.parse(request["values"], ceiling)
-                    if request["mode"] not in ("fixed", "mass"):
+                    modes = ("fixed",) if reference is None else ("fixed", "mass")
+                    if request["mode"] not in modes:
                         raise ValueError("未知阻尼模式")
                     damping_mode = request["mode"]
-                    # Tighten immediately. Only increases share the one-second gain ramp.
-                    tuning.torque_limit = min(tuning.torque_limit, target.torque_limit)
+                    if enabled:
+                        # Tighten immediately. Only increases share the one-second gain ramp.
+                        tuning.torque_limit = min(tuning.torque_limit, target.torque_limit)
+                        transition = tuning, target, stamp
+                        message = "已接受参数 · 增益在 1 秒内过渡到设定值"
+                    else:
+                        tuning = target
+                        transition = None
+                        message = "参数已更新 · 仍为 OFF，开启后生效"
                     args.torque_limit = tuning.torque_limit
-                    transition = tuning, target, stamp
-                    message = "已接受参数 · 增益在 1 秒内过渡到设定值"
                 except (ValueError, TypeError, KeyError) as exc:
                     message = f"未应用 · {exc}"
         elif command == "toggle_joints" and request is not None and joint_reference is not None:
@@ -455,36 +443,36 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
             print(message, flush=True)
         elif command in ("on", "off"):
             if supporting and command == "on":
-                print("请先将手臂带回模型范围，再开启。", flush=True)
+                message = "请先将手臂带回模型范围，再开启。"
             elif np.any(twist) or joint_speed > .03:
-                print("请先停稳，再输入 on 或 off。", flush=True)
+                message = "未切换 · 请先停稳后重试。"
             else:
+                message = f"{label} {command.upper()}"
                 if reference is not None and command == "on" and not enabled:
                     reference = tool_pose(model, data, frame_id, q_model)
                     if joint_reference is not None:
                         joint_reference = np.maximum(q, model.lowerPositionLimit[:len(q)])
-                    print("已将当前位置和姿态设为新的弹簧参考。", flush=True)
+                    message += " · 已将当前位置和姿态设为新的弹簧参考。"
                 enabled = command == "on"
-                print(f"{label} {command.upper()}", flush=True)
+            print(message, flush=True)
         elif command:
             print("输入 on、off 或 q，再回车。", flush=True)
         if reference is not None:
             current = tool_pose(model, data, frame_id, q_model)
             error = cartesian_pose_error(current, reference)
         brake_delta = 0.
-        active_gains = gains
+        active_gains = tuning.gains
         if supporting:
             task_torque = np.clip(-BOUNDARY_DAMPING * qd, -args.torque_limit, args.torque_limit)
         elif not enabled:
             task_torque = np.zeros(len(q))
         elif reference is None:
-            task_torque = damping_torque_from_twist(jac, twist, gains, args.torque_limit)
+            task_torque = damping_torque_from_twist(jac, twist, active_gains, args.torque_limit)
         else:
             joint_torque = None
             joint_weight += np.clip(float(joint_enabled) - joint_weight, -dt, dt)
             if joint_reference is not None and joint_weight > 0.:
                 joint_torque = joint_weight * (tuning.joint_k * (joint_reference - q) - tuning.joint_d * qd)
-            active_gains = tuning.gains
             if damping_mode == "mass":
                 try:
                     active_gains = effective_mass_damping(model, data, q_model, jac, tuning.stiffness,
@@ -497,47 +485,51 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
             task_torque[1] = brake_near_joint2_lower_limit(
                 before_brake, q[1] - model.lowerPositionLimit[1], qd[1], args.torque_limit)
             brake_delta = task_torque[1] - before_brake
-        tau = checked_feedforward(model, data, q_model, task_torque, dragging=True)
+        tau = checked_feedforward(model, data, q_model, task_torque, dragging=True, gravity_fn=gravity_fn)
         for motor, torque in zip(motors, tau):
             motor.send_mit(0., 0., 0., 0., float(torque))
         peak_torque = np.max(np.abs(task_torque))
         detail = ""
-        if impedance_log is not None:
+        display_due = panel is not None and (request is not None or stamp - last_display >= .1)
+        if impedance_log is not None or display_due:
             # The status frame is sampled before this cycle's MIT command.
             j3 = snapshots[2]
             measured = j3.state.torq if np.isfinite(j3.state.torq) else None
-            position_mm = 1000 * np.linalg.norm(error[:3])
-            angle_deg = np.degrees(np.linalg.norm(error[3:]))
-            elevation = tool_elevation_deg(current)
-            ref_elevation = tool_elevation_deg(reference)
+            position_mm = 1000 * np.linalg.norm(error[:3]) if reference is not None else None
+            angle_deg = np.degrees(np.linalg.norm(error[3:])) if reference is not None else None
             at_limit = peak_torque >= args.torque_limit * (1. - 1e-12)
             applied_d = active_gains if enabled else np.zeros(6)
-            if panel and stamp - last_display >= .1:
+            applied_weight = joint_weight if enabled else 0.
+            if display_due:
                 try:
                     panel.publish(state="越界支撑" if supporting else ("ON" if enabled else "OFF"),
-                                  mode=damping_mode, mm=position_mm, deg=angle_deg, speed=speed,
+                                  mode=damping_mode, mm=position_mm, deg=angle_deg, speed=speed, spin=spin,
                                   torque=peak_torque, limited=bool(at_limit), values=tuning.fields(),
                                   active_d=applied_d.tolist(), ack=ack, message=message,
-                                  joints=joint_enabled, joint_weight=joint_weight,
+                                  joints=joint_enabled, joint_weight=applied_weight,
                                   joint3_command=tau[2], joint3_feedback=measured)
                 except OSError as exc:
                     raise HomeRequested("与调参窗口的连接已关闭") from exc
                 last_display = stamp
+        if impedance_log is not None:
+            elevation = tool_elevation_deg(current)
+            ref_elevation = tool_elevation_deg(reference)
             try:
                 impedance_log.writerow((stamp - started, int(enabled), position_mm, angle_deg,
                                         speed, spin, peak_torque, args.torque_limit, int(at_limit),
                                         *error, *task_torque, elevation, ref_elevation, *q, *(tau - task_torque),
                                         qd[1], brake_delta, int(supporting), damping_mode,
                                         *applied_d, int(release_mark), *tuning.stiffness, tuning.ratio,
-                                        tuning.joint_k * joint_weight,
-                                        tuning.joint_d * joint_weight, *tuning.gains,
+                                        tuning.joint_k * applied_weight,
+                                        tuning.joint_d * applied_weight, *tuning.gains,
                                         tau[2], measured, j3.feedback_age_s, j3.feedback_sequence,
-                                        ",".join(position_check.rechecked)))
+                                        ",".join(position_check.rechecked), args.gravity_model))
             except OSError as error:
                 raise HomeRequested(f"阻抗日志写入失败：{error}") from error
-            detail = (f"  阻尼 {damping_mode}  参考偏差 {position_mm:.1f} mm、{angle_deg:.2f}°"
-                      f"  夹爪仰角 {elevation:+.1f}°（参考 {ref_elevation:+.1f}°）"
-                      + ("  已达力矩限幅" if at_limit else ""))
+            if enabled:
+                detail = (f"  阻尼 {damping_mode}  参考偏差 {position_mm:.1f} mm、{angle_deg:.2f}°"
+                          f"  夹爪仰角 {elevation:+.1f}°（参考 {ref_elevation:+.1f}°）"
+                          + ("  已达力矩限幅" if at_limit else ""))
             if brake_delta > .001:
                 detail += f"  joint2 近下限减速（{np.degrees(q[1]):.1f}°）"
         if stamp - last_print >= .5:
@@ -549,7 +541,7 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
             peak_joint_speed = 0.
 
 
-def settle_before_home(model, motors, joints, torque_limit):
+def settle_before_home(model, motors, joints, torque_limit, *, gravity_fn=None):
     """Use only gravity and bounded opposing damping until a home entry is possible."""
     q, stamp = read_positions(motors, joints, enabled=True, timeout_ms=30)
     velocity = np.zeros_like(q)
@@ -563,7 +555,7 @@ def settle_before_home(model, motors, joints, torque_limit):
         if time.monotonic() - stamp > MAX_SAMPLE_SECONDS:
             raise RuntimeError("缓停反馈已过期")
         damping = np.clip(-BOUNDARY_DAMPING * velocity, -torque_limit, torque_limit)
-        tau = checked_feedforward(model, data, pad_q_for_model(model, q), damping)
+        tau = checked_feedforward(model, data, pad_q_for_model(model, q), damping, gravity_fn=gravity_fn)
         for motor, torque in zip(motors, tau):
             motor.send_mit(0., 0., 0., 0., float(torque))
         if excursion <= HOME_ENTRY_MARGIN and np.max(np.abs(velocity)) <= .03:
@@ -582,9 +574,9 @@ def settle_before_home(model, motors, joints, torque_limit):
         q, stamp = next_q, next_stamp
 
 
-def safe_home_after_drag(model, motors, joints, torque_limit=DEFAULT_IMPEDANCE_TORQUE_LIMIT):
+def safe_home_after_drag(model, motors, joints, torque_limit=DEFAULT_IMPEDANCE_TORQUE_LIMIT, *, gravity_fn=None):
     """Hold the measured pose, follow a minimum-jerk path to zero, then settle."""
-    q, started = settle_before_home(model, motors, joints, torque_limit)
+    q, started = settle_before_home(model, motors, joints, torque_limit, gravity_fn=gravity_fn)
     print("正在回零，请让开路径。再次按 Ctrl+C 可中止并失能。", flush=True)
     data = model.createData()
     home_start = q.copy()
@@ -605,15 +597,15 @@ def safe_home_after_drag(model, motors, joints, torque_limit=DEFAULT_IMPEDANCE_T
         check_limits(model, q, measured=True, home_start=home_start)
         if np.max(np.abs(q - target)) > TRACKING_TOLERANCE:
             raise RuntimeError("回零跟踪误差超过 3°")
-        tau = checked_feedforward(model, data, pad_q_for_model(model, q), zero)
+        tau = checked_feedforward(model, data, pad_q_for_model(model, q), zero, gravity_fn=gravity_fn)
         for motor, joint, position, torque in zip(motors, joints, target, tau):
             motor.send_mit(float(position), 0., gain * joint.kp, gain * joint.kd, float(torque))
 
-        if progress >= 1. and np.max(np.abs(q)) <= START_TOLERANCE:
+        if progress >= 1. and np.max(np.abs(q)) <= HOME_TOLERANCE:
             if settled_since is None:
                 settled_since = stamp
             elif stamp - settled_since >= .5:
-                unload_at_home(model, data, motors, joints, home_start, q, stamp)
+                unload_at_home(model, data, motors, joints, home_start, q, stamp, gravity_fn=gravity_fn)
                 return
         else:
             settled_since = None
@@ -628,7 +620,7 @@ def safe_home_after_drag(model, motors, joints, torque_limit=DEFAULT_IMPEDANCE_T
         stamp = next_stamp
 
 
-def unload_at_home(model, data, motors, joints, home_start, q, stamp):
+def unload_at_home(model, data, motors, joints, home_start, q, stamp, *, gravity_fn=None):
     """Transfer the load to a support before the normal motor disable."""
     print("已回零，请托稳或放在支架上。保持 3 秒后用 2 秒逐步卸力。", flush=True)
     unload_after = stamp + HOME_SUPPORT_SECONDS
@@ -645,7 +637,7 @@ def unload_at_home(model, data, motors, joints, home_start, q, stamp):
         error = np.max(np.abs(q))
         if error > TRACKING_TOLERANCE:
             raise RuntimeError("零位卸力时跟踪误差超过 3°")
-        if error > START_TOLERANCE or speed > .03:
+        if error > HOME_TOLERANCE or speed > .03:
             if stamp >= unload_after:
                 print("检测到零位移动，正在恢复支撑。请托稳机械臂。", flush=True)
             gain = min(1., gain + dt / HOLD_SECONDS)
@@ -654,15 +646,17 @@ def unload_at_home(model, data, motors, joints, home_start, q, stamp):
             gain = max(0., gain - dt / UNLOAD_SECONDS)
         else:
             gain = min(1., gain + dt / HOLD_SECONDS)
-        gravity = checked_feedforward(model, data, pad_q_for_model(model, q), np.zeros_like(q))
+        gravity = checked_feedforward(model, data, pad_q_for_model(model, q), np.zeros_like(q),
+                                      gravity_fn=gravity_fn)
         for motor, joint, torque in zip(motors, joints, gravity):
             motor.send_mit(0., 0., gain * joint.kp, gain * joint.kd, float(gain * torque))
     print("零位卸力完成，准备失能。", flush=True)
 
 
-def run(args, cfg, model, frame_id, joints, output):
+def run(args, cfg, model, frame_id, joints, output, *, gravity_fn=None):
     # Keep the live limit for boundary support and homing local to this session.
     args = copy(args)
+    args.gravity_model = getattr(args, "gravity_model", "dynamics")
     phase = "连接及初始检查"
     log_file = None
     outcome = "正常结束"
@@ -695,7 +689,7 @@ def run(args, cfg, model, frame_id, joints, output):
                                         "damping_ratio", "joint_stiffness", "joint_damping",
                                         *(f"fixed_gain_{a}" for a in ("x", "y", "z", "rx", "ry", "rz")),
                                         "command_joint3_nm", "feedback_joint3_nm", "feedback_joint3_age_s",
-                                        "feedback_joint3_sequence", "position_recheck_joints"))
+                                        "feedback_joint3_sequence", "position_recheck_joints", "gravity_model"))
                 print(f"阻抗拖动日志：{output}", flush=True)
             bus = Controller(args.channel or cfg["channel"])
             cleanup.callback(bus.close)
@@ -704,23 +698,21 @@ def run(args, cfg, model, frame_id, joints, output):
                 raise RuntimeError("本例需要 motorbridge 0.6.1 的 RS 指定 Host ID 读参接口")
             if not args.preflight and any(not callable(getattr(m, "get_state_snapshot", None)) for m in motors):
                 raise RuntimeError("运动模式需要 motorbridge 0.6.1 的 get_state_snapshot，请运行 uv sync --locked")
-            initial, _ = read_positions(motors, joints)
-            checked_hold_position(model, initial)
             if args.preflight:
+                initial, _ = read_positions(motors, joints)
+                check_limits(model, initial, measured=True)
                 samples = [initial]
                 deadline = time.monotonic() + HOLD_SECONDS
                 while time.monotonic() < deadline:
                     time.sleep(SAMPLE_PERIOD)
                     q, _ = read_positions(motors, joints)
-                    checked_hold_position(model, q)
+                    check_limits(model, q, measured=True)
                     samples.append(q)
                 drift = np.max(np.ptp(samples, axis=0))
-                if drift > START_TOLERANCE:
-                    raise RuntimeError("只读检查期间关节偏移超过 0.5°")
-                print(f"只读反馈通过，{len(samples)} 批，六轴角度 {np.degrees(samples[-1]).round(2)}°，"
+                print(f"只读反馈，{len(samples)} 批，六轴角度 {np.degrees(samples[-1]).round(2)}°，"
                       f"最大峰峰值 {np.degrees(drift):.3f}°")
                 gravity = checked_feedforward(model, model.createData(), pad_q_for_model(model, samples[-1]),
-                                              np.zeros(len(joints)))
+                                              np.zeros(len(joints)), gravity_fn=gravity_fn)
                 print(f"当前模型重力前馈 {gravity.round(3)} N·m（只读预估）")
                 return
             motor_map = {joint.name: motor for joint, motor in zip(joints, motors)}
@@ -732,11 +724,13 @@ def run(args, cfg, model, frame_id, joints, output):
                     motor.ensure_mode(Mode.MIT, 1000)
             motors = [GuidanceMotor(j, m, protection) for j, m in zip(joints, motors)]
             phase = "使能及重力补偿建立"
-            initial_sample = engage(motors, joints, model, impedance=args.stiffness is not None, panel=panel)
+            initial_sample = engage(motors, joints, model, impedance=args.stiffness is not None, panel=panel,
+                                    gravity_fn=gravity_fn)
             phase = "手动拖动"
             home_phase = "回零"
             try:
-                hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_log, panel)
+                hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_log, panel,
+                           gravity_fn=gravity_fn)
             except HomeRequested as error:
                 home_phase = f"手动拖动（{error}）→ 回零"
                 print(f"{error}。结束拖动。", flush=True)
@@ -750,7 +744,7 @@ def run(args, cfg, model, frame_id, joints, output):
                     panel.publish(phase="正在准备回零")
                 except OSError:
                     pass  # Closing the panel is itself a request to return home.
-            safe_home_after_drag(model, motors, joints, args.torque_limit)
+            safe_home_after_drag(model, motors, joints, args.torque_limit, gravity_fn=gravity_fn)
         if protection and protection.reason:
             raise RuntimeError(protection.reason)
     except BaseException as error:
@@ -772,13 +766,18 @@ def run(args, cfg, model, frame_id, joints, output):
 def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQUE_LIMIT, **defaults):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--impedance", action="store_true", help="手动拖动时增加末端位姿弹簧和阻尼")
-    parser.add_argument("--ui", action="store_true", help="在现场桌面打开阻抗调参窗口")
+    parser.add_argument("--ui", action=argparse.BooleanOptionalAction, default=True,
+                        help="默认打开调参窗口，使用 --no-ui 仅在终端操作")
+    parser.add_argument("--start-on", action="store_true", help="就绪后直接开启阻尼或阻抗，默认 OFF 仅重力补偿")
     parser.add_argument("--damping-mode", choices=("fixed", "mass"),
                         help="阻抗启动时选择固定阻尼或末端等效质量阻尼")
     parser.add_argument("--damping-ratio", type=float, help="等效质量模式的目标阻尼比")
     parser.add_argument("--joint-impedance", action=argparse.BooleanOptionalAction, default=False, help="开启末端阻抗并叠加 joint1 至 joint6 各自的弹簧和阻尼")
-    parser.add_argument("--identified-dynamics", nargs="?", type=Path, const=DEFAULT_RS_IDENTIFICATION,
-                        metavar="YAML", help="使用内置 RS 辨识模型，或指定上游导出的 joint_dynamics.yaml")
+    gravity = parser.add_mutually_exclusive_group()
+    gravity.add_argument("--gravity-model", choices=(*STATIC_RS_FITS, "dynamics"),
+                         help="static 默认使用 112 姿态带偏置版，static-no-offset 使用无偏置版，dynamics 使用原动力学模型")
+    gravity.add_argument("--identified-dynamics", nargs="?", type=Path, const=DEFAULT_RS_IDENTIFICATION,
+                         metavar="YAML", help="沿用原动力学模型的重力项，可指定 joint_dynamics.yaml")
     parser.add_argument("--stiffness", nargs=6, type=float, metavar=("KX", "KY", "KZ", "KRX", "KRY", "KRZ"),
                         help="阻抗模式的平移刚度（N/m）和旋转刚度（N·m/rad）")
     parser.add_argument("--channel", help="覆盖 RS YAML 中的 CAN 接口")
@@ -793,8 +792,6 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
     args = parser.parse_args()
     if args.joint_impedance:
         args.impedance = True
-    if args.ui and not args.impedance:
-        parser.error("--ui 需要 --impedance 或 --joint-impedance")
     if not args.impedance and (args.damping_mode is not None or args.damping_ratio is not None):
         parser.error("--damping-mode 和 --damping-ratio 仅适用于阻抗模式")
     args.damping_mode = args.damping_mode or "fixed"
@@ -802,13 +799,14 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
         args.damping_ratio = DEFAULT_DAMPING_RATIO
     if not np.isfinite(args.damping_ratio) or args.damping_ratio <= 0:
         parser.error("--damping-ratio 必须为有限正值")
+    default_limit = default_impedance_limit if args.impedance else .25
     if args.ui:
         args.ui_torque_max = MAX_UI_TORQUE_LIMIT if args.torque_limit is None else args.torque_limit
         if not 0 < args.ui_torque_max <= MAX_UI_TORQUE_LIMIT:
             parser.error(f"--ui 的 --torque-limit 须大于 0 且不超过 {MAX_UI_TORQUE_LIMIT:.2f} N·m")
-        args.torque_limit = min(default_impedance_limit, args.ui_torque_max)
+        args.torque_limit = min(default_limit, args.ui_torque_max)
     if args.torque_limit is None:
-        args.torque_limit = default_impedance_limit if args.impedance else .25
+        args.torque_limit = default_limit
     if args.impedance:
         print(f"启动阻尼 {args.damping_mode} · mass 阻尼比 {args.damping_ratio:g} · 各轴阻尼上限为固定增益的 2 倍")
         if args.stiffness is None:
@@ -824,12 +822,26 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
 
     cfg = load_cfg("rebotarm_rs.yaml")
     model = load_robot_model(cfg["urdf_path"])
-    if args.identified_dynamics is not None:
-        try:
-            model = load_identified_rs_model(model, args.identified_dynamics)
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-            parser.error(f"RS 辨识模型加载失败：{error}")
-        print(f"重力补偿使用 RS 辨识模型：{args.identified_dynamics}")
+    args.gravity_model = args.gravity_model or ("dynamics" if args.identified_dynamics else "static")
+    export = args.identified_dynamics or DEFAULT_RS_IDENTIFICATION
+    gravity_fn = None
+    try:
+        model = load_identified_rs_model(model, export)
+        if args.gravity_model != "dynamics":
+            gravity_fn = load_rs_static_gravity(model, args.gravity_model)
+        if args.dry_run:
+            zero_tau = checked_feedforward(model, model.createData(), np.zeros(6), np.zeros(6),
+                                           gravity_fn=gravity_fn)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        parser.error(f"RS 辨识模型加载失败：{error}")
+    print(f"RS 动力学模型 · {export}")
+    if gravity_fn is None:
+        print("重力前馈 · dynamics · 动力学模型重力项")
+    else:
+        label = "带偏置" if args.gravity_model == "static" else "无偏置"
+        print(f"重力前馈 · {args.gravity_model} · RS 空夹爪 112 姿态{label} · {STATIC_RS_FITS[args.gravity_model][0]}")
+    if args.dry_run:
+        print(f"零位重力前馈 {zero_tau.round(3)} N·m（离线预估）")
     frame_id = model.getFrameId(cfg["end_effector_frame"])
     joint_names = cfg["groups"]["arm"]["joints"]
     joints_by_name = {joint.name: joint for joint in cfg["joints"]}
@@ -840,26 +852,24 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
         parser.error("RS 配置中的 arm 组必须与 URDF 的六个机械臂关节一致")
     print(f"RS · {args.channel or cfg['channel']} · 手动拖动"
           f" · 阻尼 {list(args.gains)} · 限幅 {args.torque_limit:g} N·m")
+    if not args.preflight:
+        control = "阻抗" if args.impedance else "阻尼"
+        print(f"就绪后{control} {'ON' if args.start_on else 'OFF · 仅重力补偿'}")
     if args.impedance:
         print(f"笛卡尔阻抗 · 平移刚度 {list(args.stiffness[:3])} N/m"
               f" · 旋转刚度 {list(args.stiffness[3:])} N·m/rad")
-    if args.ui:
+    if args.ui and not args.preflight:
         print(f"UI 附加力矩限幅 · 启动 {args.torque_limit:.2f} N·m · 可调最高 {args.ui_torque_max:.2f} N·m")
     if args.joint_impedance:
         print(f"joint1 至 joint6 叠加关节阻抗 · 每轴刚度 {JOINT_STIFFNESS:g} N·m/rad"
               f" · 每轴阻尼 {JOINT_DAMPING:g} N·m·s/rad")
-    for i in (1, 2):
-        lower = model.lowerPositionLimit[i]
-        print(f"{joint_names[i]} 启动实测下限 {np.degrees(lower - ZERO_FEEDBACK_TOLERANCE):g}°"
-              f"，指令下限 {np.degrees(lower):g}°", flush=True)
     if args.dry_run:
         return 0
 
     mode = "impedance" if args.impedance else "damping"
     if args.joint_impedance:
         mode = "impedance_joint"
-    if args.identified_dynamics is not None:
-        mode += "_identified"
+    mode += "_identified" if gravity_fn is None else f"_{args.gravity_model}"
     output = args.output or Path("logs") / f"rs_cartesian_{mode}_{datetime.now():%Y%m%d_%H%M%S_%f}.csv"
     if not args.preflight and not sys.stdin.isatty():
         parser.error("请从现场交互终端启动手动拖动，以便输入 q 或按 Ctrl+C 退出")
@@ -868,7 +878,7 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
             parser.error(f"CSV 已存在：{output}")
         output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        run(args, cfg, model, frame_id, joints, output)
+        run(args, cfg, model, frame_id, joints, output, gravity_fn=gravity_fn)
     except KeyboardInterrupt:
         print("测试已中断。", file=sys.stderr)
         return 130
