@@ -1,0 +1,360 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="ReBot_Arm_RS_sim">
+  <material name="rs_base_black">
+    <color rgba="0.03 0.03 0.03 1" />
+  </material>
+  <material name="rs_motor_black">
+    <color rgba="0.03 0.03 0.03 1" />
+  </material>
+  <material name="rs_pla_black">
+    <color rgba="0.03 0.03 0.03 1" />
+  </material>
+  <material name="rs_wordmark_black">
+    <color rgba="0.03 0.03 0.03 1" />
+  </material>
+  <material name="rs_anodized_silver">
+    <color rgba="0.720 0.760 0.730 1" />
+  </material>
+  <material name="rs_seeed_green">
+    <color rgba="0.725 0.835 0.118 1" />
+  </material>
+  <link name="base_link">
+    <inertial>
+      <origin xyz="2.11732048988048E-06 -1.20366885207813E-04 2.43592189046151E-02" rpy="0 0 0" />
+      <mass value="1.1667" />
+      <inertia ixx="2.9167493776e-03" ixy="-1.0535402317e-08" ixz="-1.1316437857e-07" iyy="2.0349818710e-03" iyz="3.1963830031e-06" izz="3.6333238551e-03" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/base_link.STL" />
+      </geometry>
+      <material name="rs_base_black" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/base_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="link1">
+    <inertial>
+      <origin xyz="8.15522973685686E-03 1.24624568079546E-03 3.30750219717587E-02" rpy="0 0 0" />
+      <mass value="0.443" />
+      <inertia ixx="8.4813609286e-04" ixy="-1.4064234956e-06" ixz="-1.1373987557e-04" iyy="6.1454307187e-04" iyz="-4.1927589506e-06" izz="6.3022911078e-04" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/link1.STL" />
+      </geometry>
+      <material name="rs_anodized_silver" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/link1.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="link2">
+    <inertial>
+      <origin xyz="-1.17865483909883E-01 -3.41458142637632E-03 -2.71478520051765E-02" rpy="0 0 0" />
+      <mass value="2.0" />
+      <inertia ixx="1.4281392598e-03" ixy="-4.2941102050e-06" ixz="8.9504014349e-06" iyy="1.4384089007e-02" iyz="7.2917424191e-06" izz="1.4224764366e-02" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/motor_2_3.STL" />
+      </geometry>
+      <material name="rs_motor_black" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/cnc2.STL" />
+      </geometry>
+      <material name="rs_anodized_silver" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/pla2_black.STL" />
+      </geometry>
+      <material name="rs_pla_black" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/pla2_green.STL" />
+      </geometry>
+      <material name="rs_seeed_green" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/link2.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="link3">
+    <inertial>
+      <origin xyz="1.03451832994039E-01 -6.64307460668236E-02 -2.70970933658672E-02" rpy="0 0 0" />
+      <mass value="1.1" />
+      <inertia ixx="1.4482173015e-03" ixy="7.8906184289e-04" ixz="1.3425127371e-04" iyy="7.4314287709e-03" iyz="-1.2258332213e-05" izz="7.4711347281e-03" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/cnc3.STL" />
+      </geometry>
+      <material name="rs_anodized_silver" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/motor_4.STL" />
+      </geometry>
+      <material name="rs_motor_black" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/pla3_black_without_seeed_badge.STL" />
+      </geometry>
+      <material name="rs_pla_black" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/pla3_seeed_badge_with_counters.STL" />
+      </geometry>
+      <material name="rs_seeed_green" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/pla3_seeed_wordmark_backing.STL" />
+      </geometry>
+      <material name="rs_wordmark_black" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/pla3_green.STL" />
+      </geometry>
+      <material name="rs_seeed_green" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/link3.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="link4">
+    <inertial>
+      <origin xyz="4.76022253393620E-02 -4.41566090977058E-02 -3.13881931172646E-02" rpy="0 0 0" />
+      <mass value="0.67" />
+      <inertia ixx="1.4433732703e-03" ixy="8.1932125338e-04" ixz="-1.4624649946e-05" iyy="1.7314502031e-03" iyz="1.4390006622e-05" izz="2.0799615495e-03" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/motor_5.STL" />
+      </geometry>
+      <material name="rs_motor_black" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/cnc4.STL" />
+      </geometry>
+      <material name="rs_anodized_silver" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/link4.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="link5">
+    <inertial>
+      <origin xyz="-1.14306165127361E-02 4.43703025920208E-06 4.80321146723264E-02" rpy="0 0 0" />
+      <mass value="0.5336" />
+      <inertia ixx="5.1779842419e-04" ixy="-8.5541475736e-08" ixz="1.1188625044e-04" iyy="6.1605520393e-04" iyz="-2.5954767389e-07" izz="3.9987421928e-04" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/motor_6.STL" />
+      </geometry>
+      <material name="rs_motor_black" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/cnc5.STL" />
+      </geometry>
+      <material name="rs_anodized_silver" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/pla5_green.STL" />
+      </geometry>
+      <material name="rs_seeed_green" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/link5.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="link6">
+    <inertial>
+      <origin xyz="2.17609546305503E-05 -4.25806890449257E-08 4.34618282827632E-03" rpy="0 0 0" />
+      <mass value="0.0573" />
+      <inertia ixx="1.3816585042e-05" ixy="1.9913671350e-10" ixz="3.6690820879e-09" iyy="1.3685432250e-05" iyz="2.1050511466e-11" izz="2.6662643200e-05" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/link6.STL" />
+      </geometry>
+      <material name="rs_motor_black" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/link6.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="end_link">
+    <inertial>
+      <origin xyz="-0.103395275955 0.000100877056216 -4.33574121428e-06" rpy="0 0 0" />
+      <mass value="0.676" />
+      <inertia ixx="0.00101853896115" ixy="1.54321790656e-06" ixz="-3.18978754071e-08" iyy="0.000869578843674" iyz="3.17557263537e-06" izz="0.0015336439644" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/pla7_green.STL" />
+      </geometry>
+      <material name="rs_seeed_green" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/cnc7.STL" />
+      </geometry>
+      <material name="rs_anodized_silver" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/motor_7.STL" />
+      </geometry>
+      <material name="rs_motor_black" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/gripper_end.STL" />
+      </geometry>
+    </collision>
+    <visual>
+      <origin xyz="-0.041939 -7.3385E-05 0" rpy="1.5708 -1.5708 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/pla_left.STL" />
+      </geometry>
+      <material name="rs_pla_black" />
+    </visual>
+    <visual>
+      <origin xyz="-0.041939 -7.3385E-05 0" rpy="1.5708 -1.5708 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/cnc_left.STL" />
+      </geometry>
+      <material name="rs_anodized_silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.041939 -7.3385E-05 0" rpy="1.5708 -1.5708 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/gripper_left.STL" />
+      </geometry>
+    </collision>
+    <visual>
+      <origin xyz="-0.041939 7.3385E-05 0" rpy="-1.5708 -1.5708 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/pla_right.STL" />
+      </geometry>
+      <material name="rs_pla_black" />
+    </visual>
+    <visual>
+      <origin xyz="-0.041939 7.3385E-05 0" rpy="-1.5708 -1.5708 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/cnc_right.STL" />
+      </geometry>
+      <material name="rs_anodized_silver" />
+    </visual>
+    <collision>
+      <origin xyz="-0.041939 7.3385E-05 0" rpy="-1.5708 -1.5708 0" />
+      <geometry>
+        <mesh filename="../meshes_rs/gripper_right.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="joint1" type="revolute">
+    <origin xyz="-0.00034283 -0.00098683 0.075" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="link1" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-2.8" upper="2.8" effort="36" velocity="50" />
+  </joint>
+  <joint name="joint2" type="revolute">
+    <origin xyz="0.020343 0.027237 0.07" rpy="-1.5708 0 0" />
+    <parent link="link1" />
+    <child link="link2" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="3.14" effort="36" velocity="50" />
+  </joint>
+  <joint name="joint3" type="revolute">
+    <origin xyz="-0.236 0 0" rpy="0 0 0" />
+    <parent link="link2" />
+    <child link="link3" />
+    <axis xyz="0 0 -1" />
+    <limit lower="0" upper="3.14" effort="36" velocity="50" />
+  </joint>
+  <joint name="joint4" type="revolute">
+    <origin xyz="0.228 -0.072746 0.0045" rpy="0 0 0" />
+    <parent link="link3" />
+    <child link="link4" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
+  </joint>
+  <joint name="joint5" type="revolute">
+    <origin xyz="0.087 -0.048 -0.03075" rpy="-1.5708 0 0" />
+    <parent link="link4" />
+    <child link="link5" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
+  </joint>
+  <joint name="joint6" type="revolute">
+    <origin xyz="0.0365 0 0.048" rpy="0 1.5708 0" />
+    <parent link="link5" />
+    <child link="link6" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-1.57" upper="1.57" effort="14" velocity="40" />
+  </joint>
+  <joint name="end_joint" type="fixed">
+    <origin xyz="0 0 0.16621" rpy="3.1416 -1.5708 0" />
+    <parent link="link6" />
+    <child link="end_link" />
+    <axis xyz="0 0 0" />
+  </joint>
+</robot>

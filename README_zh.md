@@ -136,6 +136,7 @@
 | `--gravity-model static-121`（默认） | `rs_static_121.npz`，112 个原姿态加 9 个折叠姿态，含偏置 |
 | `--gravity-model static` | `rs_static_112.npz`，112 姿态带偏置版 |
 | `--gravity-model static-no-offset` | `rs_static_112_no_offset.npz`，独立拟合的无偏置版本 |
+| `--gravity-npz calibration/rs_gravity.npz` | 仅本次运行使用示例 13 或 Hopcan 导出的 RS 实机静态参数 |
 | `--gravity-model dynamics` | 原有 `joint_dynamics.yaml` 配套的动力学模型重力项 |
 
 案例 11 对比重力补偿时，先按下方命令启动 121 版，保持笛卡尔阻尼 OFF。正常回零退出并确认失能后，另一次启动时加 `--gravity-model static` 选择 112 版。UI 的阻尼开关不会切换重力模型。
@@ -155,4 +156,40 @@ cd ~/reBotArm_control_py
 
 所有选项均沿用本地关节限位、工具帧及 [rebot-dynamics-id 固定夹爪动力学参数](https://github.com/pioneer-yolo-12/rebot-dynamics-id/tree/50fda2f058c8c3f3d53c931daa6e83d718d00906/robots/rebot_rs) 的质量矩阵和转子惯量，供等效质量阻尼使用。加载器核对六轴关节顺序、轴向、安装位姿和工具帧。旧选项 `--identified-dynamics [YAML]` 沿用指定动力学模型的重力项，与 `--gravity-model` 互斥。
 
-要使用针对另一台 B601-RS 重新辨识的结果，可在上游辨识环境中运行 `rebot-id identify --robot rebot_rs --static-data <双向静态采样.csv> --dynamic-data <动态激励.npz> --out-dir <导出目录>`。保留导出的 URDF 和 YAML 的相对路径，在本示例中传入 `--identified-dynamics <导出目录>/joint_dynamics.yaml`。本示例拖动 CSV 中的重力和附加力矩列是下发指令，拟合本机参数需要独立的力矩观测。
+如需同时更换整套动力学模型，可在上游辨识环境中运行 `rebot-id identify --robot rebot_rs --static-data <双向静态采样.csv> --dynamic-data <动态激励.npz> --out-dir <导出目录>`。保留导出的 URDF 和 YAML 的相对路径，在本示例中传入 `--identified-dynamics <导出目录>/joint_dynamics.yaml`。本示例拖动 CSV 中的重力和附加力矩列是下发指令，拟合本机参数需要独立的力矩观测。
+
+## 示例 13 · 为自己的 B601-RS 辨识静态重力参数
+
+只适用于已校准零位、原装空夹爪的 B601-RS。随仓库提供 [Hopcan 原脚本和许可](third_party/hopcan_static/README.md)，无需另行克隆。使用与内置 121 版相同的[实机目标及分批路线](example/data/rs_static_121.csv)，采集本机的双向实测角和力矩。不会把参考机械臂的测量值混入新数据，也不会修改零点、内置参数或案例默认值。
+
+**先预览计划**，不连接 CAN。CSV 中的角度单位为 rad，`pose_id` 1–100 为基础姿态，101–112 覆盖 J3 漂移区，113–121 覆盖折叠区。每个 `route` 独立从零位出发并返回。编号 0 是原路线上的过渡或未采用的目标，仍会经过，拟合时排除。重复编号只取第一对有效反馈。不要按 `pose_id` 排序后直接运动。
+
+```bash
+cd ~/reBotArm_control_py
+.venv/bin/python example/13_rs_gravity_identification.py --dry-run
+```
+
+**实机采集会自动运动**。原脚本通过 MotorBridge 直接使能六关节和夹爪，夹爪指令为零，插值速度参数为 0.30 rad/s。它不经过案例 11、12 的 SDK 温控和运动保护。历史路线只在原机上实测过，需现场复核本机的安装方向、零位、双向预偏移、连杆与夹爪全程间隙、线缆和回程空间。固定底座，准备零位承托和独立防坠，清空工作区，保持急停有人值守。停止其他控制程序。Ctrl+C 时原脚本可能继续回零，不能用它代替硬件急停。
+
+```bash
+.venv/bin/python example/13_rs_gravity_identification.py --collect --channel can0
+```
+
+- **整轮只需在现场输入一次 `START` 并回车**，随后自动依次执行原始 12 批路线和其中的补采，跳过已采齐的批次。每批结束尝试回零失能，批后复查失能和零位。**批间会自动重新使能，全程保持净空和急停值守。**
+- 每批启动前检查七轴失能、无故障、静止且接近零位（±5°）。若温度达到 60°C，保持失能，每 10 秒复查，降至 60°C 以下且所有检查通过后自动继续。等待超过 10 分钟、反馈异常或手动中断时停止本轮。启动温度检查不提供运行中的温度保护。
+- 日志位于 `logs/rs_gravity_identification/<会话目录>/`。若整轮后仍有漏点或中途停止，用终端打印的 `--resume` 命令在同一台、相同配置的机械臂上续采。续采有待采目标时也只需确认一次。只复用已完成且校验通过的批次，重跑仍有缺点的整批原路线。查看 `missing.txt` 了解缺少的目标。不会把漏点直接串成新轨迹。
+- 收齐 121 对共 242 条反馈后，使用 Hopcan `robust_wls` 拟合带偏置的静态重力项，默认输出 `calibration/rs_gravity.npz`。已存在时用 `--output calibration/rs_gravity_v2.npz` 另存。会话目录的 `fit_*/comparison.csv` 对比内置版和本机版在本次训练集上的力矩 RMSE，不能据此推断悬停或动态跟踪效果。
+- 已有同一台 RS 的 Hopcan 双向实机 CSV 时，可单独离线拟合。该入口按所给数据的实际姿态数计算，方向须依次为 −1、+1，双向角差小于 0.06 rad，回归矩阵须满秩。案例 11、12 的控制日志不能用于此处。
+
+```bash
+.venv/bin/python example/13_rs_gravity_identification.py --fit /path/to/merged.csv --output calibration/rs_refit.npz
+```
+
+**加载自己的参数**。已有兼容的 Hopcan RS 静态 NPZ 可以直接指定文件路径。以下命令只检查加载和零位力矩。确认型号、负载和参数来源，准备好支撑与回程空间后，选一条去掉 `--dry-run` 启动实机。
+
+```bash
+.venv/bin/python example/11_rs_hand_guided_damping.py --gravity-npz calibration/rs_gravity.npz --dry-run
+.venv/bin/python example/12_rs_cartesian_impedance.py --gravity-npz calibration/rs_gravity.npz --dry-run
+```
+
+`--gravity-npz`、`--gravity-model` 和 `--identified-dynamics` 三选一。自定义参数在连接 CAN 前校验，加载失败会报错退出。终端显示路径，日志以 `custom-<SHA256前12位>` 标识。省略这些选项即恢复内置 121 版。只替换静态重力项，按文件使用偏置，不加静摩擦前馈，案例 12 等效质量阻尼继续使用原动力学模型。

@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""B601-RS empty-gripper static gravity calibration with the original Hopcan scripts."""
+
+import argparse
+import csv
+from hashlib import sha256
+import io
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+from datetime import datetime
+import time
+
+import numpy as np
+import pinocchio as pin
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from reBotArm_control_py.actuator import load_cfg
+from reBotArm_control_py.dynamics.identified_rs import load_identified_rs_model
+from reBotArm_control_py.dynamics.static_rs import load_custom_rs_gravity, load_rs_static_gravity
+from reBotArm_control_py.kinematics import load_robot_model
+
+UPSTREAM = ROOT / "third_party/hopcan_static"
+PLAN = ROOT / "example/data/rs_static_121.csv"
+PLAN_DIGEST = "aa72da38df271a8805f22b0bfe25bf46139f95fccb53afdf71147922801c001e"
+JOINTS = [f"joint{i}" for i in range(1, 7)]
+HEADER = ["timestamp"] + [prefix + name for prefix in ("", "t_", "dir_") for name in JOINTS]
+PLAN_HEADER = ["order", "source_index"] + ["q_" + name for name in JOINTS]
+TARGETS = set(range(1, 122))
+ENV = dict(os.environ, MPLBACKEND="Agg", OPENBLAS_NUM_THREADS="1", PYTHONUNBUFFERED="1")
+
+
+def read_routes():
+    # Keep each original approach and return path, even for retries. A zero
+    # pose_id is a historical waypoint or a target excluded from the 121 fit.
+    text = PLAN.read_text(encoding="utf-8")
+    if sha256(text.encode()).hexdigest() != PLAN_DIGEST:
+        raise ValueError("121 姿态路线校验失败")
+    routes = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        routes.setdefault(row["route"], []).append(row)
+    return routes
+
+
+def check_disabled(channel):
+    """Check fresh, stationary feedback including the gripper. No enable commands."""
+    from motorbridge import Controller
+
+    bus = Controller(channel)
+    motors, history = [], []
+    hottest = 0.
+    try:
+        for i in range(1, 8):
+            motor = bus.add_robstride_motor(i, 0xfd, "rs-06" if i <= 3 else "rs-00")
+            motors.append(motor)
+            motor.robstride_set_active_report(True)
+        for _ in range(10):
+            previous = [m.get_state_snapshot() for m in motors]
+            deadline = time.monotonic() + .35
+            while True:
+                batch = [m.get_state_snapshot() for m in motors]
+                if all(s and s.feedback_age_s < .05 and
+                       (not p or s.feedback_sequence > p.feedback_sequence)
+                       for s, p in zip(batch, previous)):
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("无法确认七轴新反馈和失能状态")
+                time.sleep(.002)
+            angles = []
+            for i, (motor, snapshot) in enumerate(zip(motors, batch), 1):
+                s = snapshot.state
+                if (s.status_code != 0 or (s.arbitration_id & 0x3fffff) != i * 256 + 253
+                        or s.fault_code or motor.robstride_get_fault_report()[0]):
+                    raise RuntimeError(f"J{i} 状态、地址或故障异常，无法确认失能")
+                if not np.isfinite([s.pos, s.vel, s.torq, s.t_mos]).all() or s.t_mos <= 0:
+                    raise RuntimeError(f"J{i} 反馈异常，温度 {s.t_mos} °C")
+                hottest = max(hottest, s.t_mos)
+                angles.append(np.degrees(s.pos))
+            history.append(angles)
+            time.sleep(.025)
+        if np.max(np.abs(history)) >= 5 or np.ptp(history, axis=0).max() >= .25:
+            raise RuntimeError("请检查零位承托和夹爪，七轴须在零位 ±5° 内且静止")
+        print("确认七轴失能，角度 °", np.round(angles, 2), "温度 °C", [s.state.t_mos for s in batch])
+        return hottest
+    finally:
+        try:
+            for motor in motors:
+                motor.robstride_set_active_report(False)
+        finally:
+            bus.close()
+
+
+def wait_until_ready(channel):
+    """Only retry a warm, otherwise healthy arm. Recheck all axes before enabling."""
+    deadline = time.monotonic() + 600
+    while True:
+        hottest = check_disabled(channel)
+        if time.monotonic() >= deadline:
+            raise RuntimeError("冷却等待超时，停止本轮采集")
+        if hottest < 60:
+            return
+        print(f"最高温度 {hottest:g} °C，失能冷却中。低于 60°C 且复查通过后自动启动，请保持净空。", flush=True)
+        time.sleep(10)
+
+
+def run_collector(channel, folder, rows):
+    plan = folder / "plan.csv"
+    with plan.open("x", newline="") as stream:
+        writer = csv.DictWriter(stream, PLAN_HEADER, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    cmd = [sys.executable, "src/rebot_arm_collect_data.py", "--model", "rs",
+           "--transport", "pcan", "--channel", channel, "--plan", str(plan),
+           "--out", str(folder / "raw.csv"), "--vmax", "0.30", "--max-poses", "0"]
+    wait_until_ready(channel)
+    interrupted = False
+
+    def on_interrupt(*_):
+        # The foreground child gets the same terminal SIGINT. Let its finally
+        # block finish instead of subprocess.run killing it during the return.
+        nonlocal interrupted
+        interrupted = True
+
+    # Write directly to disk so a terminal output error cannot close the
+    # collector's stdout pipe during a move.
+    log_path = folder / "collector.log"
+    with log_path.open("xb") as log, log_path.open("rb") as monitor:
+        previous = signal.signal(signal.SIGINT, on_interrupt)
+        try:
+            with subprocess.Popen(cmd, cwd=UPSTREAM, env=ENV, stdout=log, stderr=subprocess.STDOUT) as child:
+                while child.poll() is None:
+                    print(monitor.read().decode("utf-8", errors="replace"), end="", flush=True)
+                    time.sleep(.15)
+                print(monitor.read().decode("utf-8", errors="replace"), end="", flush=True)
+                status = child.wait()
+        finally:
+            signal.signal(signal.SIGINT, previous)
+            check_disabled(channel)
+    if interrupted or status:
+        raise RuntimeError(f"本批中断或异常退出（{status}），保留原始记录，不继续运动")
+
+
+def read_pairs(path):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream)
+        if next(reader, None) != HEADER:
+            raise ValueError(f"{path} 需要 Hopcan 六轴双向静态 CSV")
+        data = np.asarray(list(reader), dtype=float)
+    if len(data) == 0:
+        return np.empty((0, 2, 19))
+    if (data.ndim != 2 or data.shape[1] != 19 or len(data) % 2 or not np.isfinite(data).all()
+            or not np.all(data[:, 13:].reshape(-1, 2, 6) == [[-1], [1]])):
+        raise ValueError(f"{path} 记录不完整、非有限或双向顺序错误")
+    return data.reshape(-1, 2, 19)
+
+
+def accept_batch(rows, folder, accepted):
+    # Raw CSV does not carry k. Upstream only prints k for completed/skipped pairs.
+    log = (folder / "collector.log").read_text(encoding="utf-8")
+    events = re.findall(r"^k=(\d+) (成对写入|dir=[^\n]*跳过整对)", log, re.M)
+    successes = [int(k) for k, event in events if event == "成对写入"]
+    pairs = read_pairs(folder / "raw.csv")
+    if ("收到 Ctrl+C" in log or not re.search(r"^finish$", log, re.M)
+            or [int(k) for k, _ in events] != list(range(len(rows)))
+            or len(successes) != len(pairs) or f"[采集] 完成 {len(pairs)} 个位姿" not in log):
+        raise ValueError("原脚本未完成本批或记录与日志不符")
+    for k, pair in zip(successes, pairs):
+        row = rows[k]
+        pose = int(row["pose_id"])
+        if not pose or pose in accepted:
+            continue
+        q = pair[:, 1:7]
+        target = [float(row["q_" + name]) for name in JOINTS]
+        if np.abs(q - target).max() >= .35 or np.abs(q[0] - q[1]).max() >= .06:
+            print(f"跳过姿态 {pose}，实测与指令或双向角差过大")
+            continue
+        accepted[pose] = pair
+
+
+def save_pairs(path, pairs):
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(HEADER)
+        for pair in pairs:
+            writer.writerows(pair)
+
+
+def collect(channel, work, routes, resume):
+    marker = work / "session.txt"
+    session = f"{PLAN_DIGEST} {channel}"
+    if resume:
+        if marker.read_text() != session:
+            raise ValueError("采集路线或 CAN 通道与原会话不一致")
+    else:
+        marker.write_text(session)
+    accepted = {}
+    for done in sorted(work.glob("*/complete")):
+        accept_batch(routes[done.parent.name.split("_")[-1]], done.parent, accepted)
+    if accepted.keys() == TARGETS:
+        return np.stack([accepted[k] for k in sorted(accepted)])
+    print("仅适用原装空夹爪 B601-RS。原脚本将使能七轴，夹爪归零，自动运动并尝试回零失能。")
+    print("请核对零位和路线，固定底座，备好零位承托和独立防坠，检查线缆，清空全程及回程。")
+    print("原脚本直接操作电机，不经过案例 11/12 的 SDK 温控和运动保护。")
+    print("现场须有人值守急停。Ctrl+C 会尝试回零，不能替代硬件急停。续采须为同一台、同一配置。")
+    print(f"{channel} · 已采 {len(accepted)}/121 · 本轮一次确认，自动执行所有待采批次和计划内补采。")
+    print("批间回零失能或等待冷却时仍会自动重新使能，请保持净空，直至整轮结束。")
+    if not sys.stdin.isatty() or input("确认现场就绪，输入 START 启动整轮，其他输入暂停：").strip() != "START":
+        raise RuntimeError("采集已暂停")
+    for name, rows in routes.items():
+        missing = {int(row["pose_id"]) for row in rows} - {0} - accepted.keys()
+        if not missing:
+            continue
+        print(f"{name} · 原路线 {len(rows)} 个位置，含 {len(missing)} 个待采目标 · {channel}", flush=True)
+        folder = work / (datetime.now().strftime("%Y%m%d%H%M%S%f") + "_" + name)
+        folder.mkdir()
+        run_collector(channel, folder, rows)
+        accept_batch(rows, folder, accepted)
+        (folder / "complete").touch()
+        save_pairs(work / "merged.csv", (accepted[k] for k in sorted(accepted)))
+        missing = sorted(TARGETS - accepted.keys())
+        (work / "missing.txt").write_text(" ".join(map(str, missing)))
+        print(f"已采 {len(accepted)}/121 · 缺少 {len(missing)} 个，详见 missing.txt")
+    if accepted.keys() != TARGETS:
+        raise RuntimeError("121 个姿态尚未采齐，未导出参数。续采会按原批次路线运行并去重")
+    return np.stack([accepted[k] for k in sorted(accepted)])
+
+
+def fit(pairs, work, output, model):
+    if not len(pairs):
+        raise ValueError("没有有效姿态")
+    q = pairs[:, :, 1:7]
+    if (np.abs(q[:, 0] - q[:, 1]).max() >= .06 or np.any(q < model.lowerPositionLimit)
+            or np.any(q > model.upperPositionLimit) or np.any(np.abs(pairs[:, :, 7:13]) > model.effortLimit)):
+        raise ValueError("双向角差过大或反馈超出 RS 模型范围")
+    positions = q.mean(axis=1)
+    if len(np.unique(positions, axis=0)) != len(pairs):
+        raise ValueError("存在重复姿态")
+    data, zero = model.createData(), np.zeros(6)
+    columns = [10 * i + j for i in range(6) for j in range(4)]
+    design = np.vstack([pin.computeJointTorqueRegressor(model, data, p, zero, zero)[:, columns]
+                        for p in positions])
+    if np.linalg.matrix_rank(np.column_stack([design, np.tile(np.eye(6), (len(pairs), 1))])) != 16:
+        raise ValueError("姿态覆盖不足，无法辨识 10 个重力基参数及 6 个偏置")
+    dataset = work / "input.csv"
+    save_pairs(dataset, pairs)
+    subprocess.run([sys.executable, "src/identify_static.py", "--model", "rs",
+                    "--method", "robust_wls", "--data-path", str(dataset),
+                    "--results-dir", str(work)], check=True, env=ENV, cwd=UPSTREAM)
+    result = work / "rs_static_robust_wls.npz"
+    custom, digest = load_custom_rs_gravity(model, result)
+    reference = load_rs_static_gravity(model, "static-121")
+    measured = pairs[:, :, 7:13].mean(axis=1)
+    print(f"{len(pairs)} 姿态训练集 RMSE（N·m），不代表独立验证或悬停效果")
+    with (work / "comparison.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["model", "overall", *JOINTS])
+        for name, gravity in (("static-121", reference), ("custom", custom)):
+            errors = np.asarray([gravity(p) for p in positions]) - measured
+            rms = np.sqrt(np.mean(errors ** 2, axis=0))
+            overall = np.sqrt(np.mean(rms ** 2))
+            writer.writerow([name, overall, *rms])
+            print(f"{name} · 总体 {overall:.5f} · J1–J6 {rms.round(5)}")
+    raw = result.read_bytes()
+    if sha256(raw).hexdigest() != digest:
+        raise ValueError("拟合结果在校验后发生变化")
+    with output.open("xb") as stream:
+        stream.write(raw)
+    print(f"已导出 {output} · custom-{digest[:12]}")
+    print("以下两条命令任选一条离线检查，去掉 --dry-run 才会启动实机：")
+    for script in ("11_rs_hand_guided_damping.py", "12_rs_cartesian_impedance.py"):
+        print(shlex.join([sys.executable, str(ROOT / "example" / script), "--gravity-npz", str(output), "--dry-run"]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="预览计划，不连接 CAN（默认）")
+    mode.add_argument("--collect", action="store_true", help="一次 START 自动执行 121 姿态分批实机采集并拟合")
+    mode.add_argument("--resume", type=Path, metavar="DIR", help="实机续采同一会话，重跑仍缺点的原批次")
+    mode.add_argument("--fit", type=Path, metavar="CSV", help="只拟合已有的 Hopcan RS 双向数据，不连接 CAN")
+    parser.add_argument("--channel", default="can0")
+    parser.add_argument("--output", type=Path, default=ROOT / "calibration/rs_gravity.npz")
+    args = parser.parse_args()
+    live = args.collect or args.resume is not None
+    try:
+        routes = read_routes()
+        model = load_identified_rs_model(load_robot_model(load_cfg("rebotarm_rs.yaml")["urdf_path"]))
+        output = args.output.expanduser().resolve()
+        if not live and not args.fit:
+            print("离线预览 · 121 姿态（基础 100 + J3 12 + 折叠 9）· 原路线含过渡和补采")
+            for name, rows in routes.items():
+                print(f"{name} · {len(rows)} 个位置")
+            print(f"{PLAN}\n输出 {output} · 实机采集需显式 --collect")
+            return 0
+        if output.suffix.lower() != ".npz" or output.exists() or ROOT / "urdf" in output.parents:
+            raise ValueError("请用 --output 指定 urdf 目录外的新 .npz 文件，不覆盖现有参数")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        if args.resume:
+            work = args.resume.expanduser().resolve()
+        else:
+            work = ROOT / "logs/rs_gravity_identification" / stamp
+            work.mkdir(parents=True)
+        print("会话目录", work, flush=True)
+        if live:
+            print("同机续采命令", shlex.join([sys.executable, str(Path(__file__).resolve()), "--resume",
+                                        str(work), "--channel", args.channel, "--output", str(output)]))
+            pairs = collect(args.channel, work, routes, bool(args.resume))
+        else:
+            pairs = read_pairs(args.fit.expanduser())
+        results = work / ("fit_" + stamp)
+        results.mkdir()
+        fit(pairs, results, output, model)
+        return 0
+    except (KeyboardInterrupt, EOFError, OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"未完成 · {exc or '已中断'}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

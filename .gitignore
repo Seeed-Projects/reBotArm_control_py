@@ -22,3 +22,7 @@ __pycache__/
 # pyproject.toml
 
 
+
+# Per-arm RS gravity identification
+/calibration/
+/logs/rs_gravity_identification/

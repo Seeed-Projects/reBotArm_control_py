@@ -2,6 +2,8 @@
 
 from hashlib import sha256
 from io import BytesIO
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 import pinocchio as pin
@@ -18,26 +20,22 @@ STATIC_RS_FITS = {
 }
 
 
-def load_rs_static_gravity(model: pin.Model, variant: str = "static"):
-    """Bind one calibrated regressor to an RS model from load_identified_rs_model.
-
-    Allocate separate Pinocchio scratch space once per session. The original
-    model's inertias and armature remain available for effective-mass damping.
-    """
+def _builtin(variant):
     filename, digest = STATIC_RS_FITS[variant]
     raw = (DEFAULT_RS_IDENTIFICATION.parent / filename).read_bytes()
     if sha256(raw).hexdigest() != digest:
         raise ValueError(f"RS 静态辨识参数校验失败：{filename}")
-    with np.load(BytesIO(raw), allow_pickle=False) as fit:
-        if model.nq != 6 or model.nv != 6 or list(model.names)[1:] != fit["joint_names"].tolist():
-            raise ValueError("RS 静态辨识需要匹配的六轴关节模型")
-        # hopcan selects base columns from [mass, hx, hy, hz] per moving
-        # body. Pinocchio stores these as the first four of ten columns.
-        indices = fit["idx_g"]
-        columns = 10 * (indices // 4) + indices % 4
-        weights = fit["pi_hat"][:len(indices)]
-        bias = fit["offset"]  # already zero for the independently refitted model
+    return raw
 
+
+def _bind(model, fit):
+    if model.nq != 6 or model.nv != 6 or list(model.names)[1:] != fit["joint_names"].tolist():
+        raise ValueError("RS 静态辨识需要匹配的六轴关节模型")
+    # Hopcan uses [mass, hx, hy, hz] per body, Pinocchio uses ten columns.
+    indices = fit["idx_g"].astype(np.intp)
+    columns = 10 * (indices // 4) + indices % 4
+    weights = fit["pi_hat"][:len(indices)]
+    bias = fit["offset"]  # The tail of pi_hat must not be added a second time.
     data = model.createData()
     zero = np.zeros(6)
 
@@ -46,3 +44,61 @@ def load_rs_static_gravity(model: pin.Model, variant: str = "static"):
         return regressor[:, columns] @ weights + bias
 
     return gravity
+
+
+def load_rs_static_gravity(model: pin.Model, variant: str = "static"):
+    """Bind a checksum-verified built-in fit without changing the inertia model."""
+    with np.load(BytesIO(_builtin(variant)), allow_pickle=False) as fit:
+        return _bind(model, fit)
+
+
+def _validate_custom(fit):
+    if (fit["param_mode"].tolist() != "base" or fit["data_source"].tolist() != "hardware_static"
+            or fit["idx_f"].shape != (0,)):
+        raise ValueError("需要 Hopcan 实机静态重力参数，不接受仿真或带摩擦回归列的结果")
+    indices = fit["idx_g"]
+    # DM and RS exports both say joint1..joint6. Compare the nominal URDF
+    # parameters in pivot-independent order, never the fitted weights.
+    with np.load(BytesIO(_builtin("static-121")), allow_pickle=False) as reference:
+        ref = reference["idx_g"]
+        nominal = reference["pi_true_b"][:len(ref)][np.argsort(ref)]
+    if (indices.dtype.kind not in "iu" or indices.shape != ref.shape
+            or not np.array_equal(np.sort(indices), np.sort(ref))):
+        raise ValueError("RS 重力基列必须完整、唯一并匹配六轴模型")
+    has_offset = fit["has_offset"].tolist()
+    if not isinstance(has_offset, bool):
+        raise ValueError("偏置标志无效")
+    n = len(indices) + (6 if has_offset else 0)
+    for key, size in (("pi_hat", n), ("pi_true_b", n), ("offset", 6)):
+        values = fit[key]
+        if values.shape != (size,) or values.dtype.kind != "f" or not np.isfinite(values).all():
+            raise ValueError(f"{key} 长度、类型或数值无效")
+    if not np.allclose(fit["pi_true_b"][:len(ref)][np.argsort(indices)], nominal, atol=1e-10, rtol=1e-7):
+        raise ValueError("固定夹爪 RS 辨识模型不匹配，请检查是否误用了 DM 参数")
+    if not np.array_equal(fit["offset"], fit["pi_hat"][len(indices):] if has_offset else np.zeros(6)):
+        raise ValueError("静态偏置与拟合系数不一致")
+
+
+def load_custom_rs_gravity(model: pin.Model, path):
+    """Return the validated gravity function and SHA-256 of the same NPZ bytes."""
+    path = Path(path).expanduser()
+    if not path.is_file() or path.suffix.lower() != ".npz":
+        raise ValueError(f"找不到静态辨识 NPZ 文件：{path}")
+    # Hopcan's numeric fits are only a few KiB. Bound both packed and unpacked size.
+    with path.open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    try:
+        with ZipFile(BytesIO(raw)) as archive:
+            if (len(raw) > 1024 * 1024 or sum(e.file_size for e in archive.infolist()) > 1024 * 1024
+                    or len(set(archive.namelist())) != len(archive.namelist())):
+                raise ValueError("参数包过大或含重复字段")
+        with np.load(BytesIO(raw), allow_pickle=False) as fit:
+            _validate_custom(fit)
+            gravity = _bind(model, fit)
+    except (BadZipFile, EOFError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        raise ValueError(f"无法使用 {path}：{exc}") from exc
+    zero_tau = gravity(np.zeros(6))
+    if (not np.all(np.isfinite(zero_tau) & (np.abs(zero_tau) <= model.effortLimit))
+            or zero_tau[2] <= 0 or zero_tau[3] <= 0):
+        raise ValueError("RS 零位补偿力矩超限或 J3/J4 方向不符")
+    return gravity, sha256(raw).hexdigest()
