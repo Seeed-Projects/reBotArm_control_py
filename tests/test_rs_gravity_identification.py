@@ -59,7 +59,7 @@ def test_resume_replays_missing_batch_only(monkeypatch, tmp_path, model):
         attempts.append(rows[0]["route"])
         events, pairs = [], []
         for k, row in enumerate(rows):
-            if len(attempts) == 1 and k == 1:
+            if int(row["pose_id"]) == skipped and attempts.count("base1") <= 4:
                 events.append(f"k={k:03} dir=-1 目标未稳定，跳过整对")
             else:
                 events.append(f"k={k:03} 成对写入")
@@ -72,9 +72,11 @@ def test_resume_replays_missing_batch_only(monkeypatch, tmp_path, model):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     prompt = Mock(return_value="START")
     monkeypatch.setattr("builtins.input", prompt)
-    with pytest.raises(RuntimeError, match="尚未采齐"):
+    with pytest.raises(RuntimeError, match="连续 3 轮无新增"):
         cal.collect("fake", tmp_path, routes, False)
-    assert len(attempts) > 1
+    assert attempts.count("base1") == 4
+    assert attempts[-3:] == ["base1"] * 3
+    assert cal.read_pairs(tmp_path / "merged.csv").shape == (120, 2, 19)
     prompt.assert_called_once()
     assert (tmp_path / "missing.txt").read_text() == str(skipped)
     attempts_before = len(attempts)
@@ -83,10 +85,38 @@ def test_resume_replays_missing_batch_only(monkeypatch, tmp_path, model):
     result = cal.collect("fake", tmp_path, routes, True)
     assert prompt.call_count == 2
     assert attempts[attempts_before:] == ["base1"]
+    assert (tmp_path / "missing.txt").read_text() == ""
     assert result.shape == (121, 2, 19)
     np.testing.assert_array_equal(result[:, 0, 0], 2 * np.arange(1, 122) - 1)
     np.testing.assert_array_equal(cal.collect("fake", tmp_path, routes, True), result)
     assert prompt.call_count == 2
+
+
+def test_stall_counter_resets_after_progress_and_counts_rounds_not_batches(tmp_path, monkeypatch):
+    # Two routes, both with missed targets. Progress after two empty rounds
+    # must allow another two empty rounds before the final success.
+    zero = dict.fromkeys(cal.PLAN_HEADER[2:], "0")
+    routes = {"a": [dict(zero, pose_id="1")], "b": [dict(zero, pose_id="2")]}
+    monkeypatch.setattr(cal, "TARGETS", {1, 2})
+    attempts = []
+
+    def simulate(channel, folder, rows):
+        pid = int(rows[0]["pose_id"])
+        attempts.append(pid)
+        assert len(attempts) <= 9
+        success = attempts.count(pid) == (3 if pid == 1 else 6)
+        event = "成对写入" if success else "dir=-1 目标未稳定，跳过整对"
+        (folder / "collector.log").write_text(f"k=000 {event}\n[采集] 完成 {int(success)} 个位姿\nfinish\n")
+        cal.save_pairs(folder / "raw.csv", [pair(rows[0], lambda q: q)] if success else [])
+
+    prompt = Mock(return_value="START")
+    monkeypatch.setattr(cal, "run_collector", simulate)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", prompt)
+    result = cal.collect("fake", tmp_path, routes, False)
+    assert attempts == [1, 2, 1, 2, 1, 2, 2, 2, 2]
+    assert result.shape == (2, 2, 19)
+    prompt.assert_called_once()
 
 
 def test_preview_and_pause_never_connect(tmp_path, monkeypatch):

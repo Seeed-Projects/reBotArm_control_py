@@ -33,6 +33,7 @@ JOINTS = [f"joint{i}" for i in range(1, 7)]
 HEADER = ["timestamp"] + [prefix + name for prefix in ("", "t_", "dir_") for name in JOINTS]
 PLAN_HEADER = ["order", "source_index"] + ["q_" + name for name in JOINTS]
 TARGETS = set(range(1, 122))
+MAX_STALLED_ROUNDS = 3
 ENV = dict(os.environ, MPLBACKEND="Agg", OPENBLAS_NUM_THREADS="1", PYTHONUNBUFFERED="1")
 
 
@@ -191,6 +192,26 @@ def save_pairs(path, pairs):
             writer.writerows(pair)
 
 
+def collect_round(channel, work, routes, accepted):
+    """Run each original route at most once if it still contains a missing target."""
+    for name, rows in routes.items():
+        pending = {int(row["pose_id"]) for row in rows} - {0} - accepted.keys()
+        if not pending:
+            continue
+        print(f"{name} · 原路线 {len(rows)} 个位置，含 {len(pending)} 个待采目标 · {channel}", flush=True)
+        folder = work / (datetime.now().strftime("%Y%m%d%H%M%S%f") + "_" + name)
+        folder.mkdir()
+        run_collector(channel, folder, rows)
+        accept_batch(rows, folder, accepted)
+        (folder / "complete").touch()
+        save_pairs(work / "merged.csv", (accepted[k] for k in sorted(accepted)))
+        missing = sorted(TARGETS - accepted.keys())
+        (work / "missing.txt").write_text(" ".join(map(str, missing)))
+        print(f"已采 {len(accepted)}/{len(TARGETS)} · 缺少 {len(missing)} 个，详见 missing.txt")
+        if not missing:
+            return
+
+
 def collect(channel, work, routes, resume):
     marker = work / "session.txt"
     session = f"{PLAN_DIGEST} {channel}"
@@ -208,26 +229,22 @@ def collect(channel, work, routes, resume):
     print("请核对零位和路线，固定底座，备好零位承托和独立防坠，检查线缆，清空全程及回程。")
     print("原脚本直接操作电机，不经过案例 11/12 的 SDK 温控和运动保护。")
     print("现场须有人值守急停。Ctrl+C 会尝试回零，不能替代硬件急停。续采须为同一台、同一配置。")
-    print(f"{channel} · 已采 {len(accepted)}/121 · 本轮一次确认，自动执行所有待采批次和计划内补采。")
-    print("批间回零失能或等待冷却时仍会自动重新使能，请保持净空，直至整轮结束。")
-    if not sys.stdin.isatty() or input("确认现场就绪，输入 START 启动整轮，其他输入暂停：").strip() != "START":
+    print(f"{channel} · 已采 {len(accepted)}/{len(TARGETS)} · 自动循环补采至采齐，连续 {MAX_STALLED_ROUNDS} 轮无新增则暂停。")
+    print("批间回零失能或等待冷却后会自动重新使能，请保持净空，直至采集结束。")
+    if not sys.stdin.isatty() or input("确认现场就绪，输入 START 启动全部采集和补采，其他输入暂停：").strip() != "START":
         raise RuntimeError("采集已暂停")
-    for name, rows in routes.items():
-        missing = {int(row["pose_id"]) for row in rows} - {0} - accepted.keys()
-        if not missing:
-            continue
-        print(f"{name} · 原路线 {len(rows)} 个位置，含 {len(missing)} 个待采目标 · {channel}", flush=True)
-        folder = work / (datetime.now().strftime("%Y%m%d%H%M%S%f") + "_" + name)
-        folder.mkdir()
-        run_collector(channel, folder, rows)
-        accept_batch(rows, folder, accepted)
-        (folder / "complete").touch()
-        save_pairs(work / "merged.csv", (accepted[k] for k in sorted(accepted)))
-        missing = sorted(TARGETS - accepted.keys())
-        (work / "missing.txt").write_text(" ".join(map(str, missing)))
-        print(f"已采 {len(accepted)}/121 · 缺少 {len(missing)} 个，详见 missing.txt")
-    if accepted.keys() != TARGETS:
-        raise RuntimeError("121 个姿态尚未采齐，未导出参数。续采会按原批次路线运行并去重")
+    round_number = stalled = 0
+    while accepted.keys() != TARGETS:
+        round_number += 1
+        before = len(accepted)
+        print(f"第 {round_number} 轮 · 待采 {len(TARGETS) - before} 个目标", flush=True)
+        collect_round(channel, work, routes, accepted)
+        added = len(accepted) - before
+        stalled = 0 if added else stalled + 1
+        print(f"第 {round_number} 轮新增 {added} 组 · 连续无新增 {stalled}/{MAX_STALLED_ROUNDS}", flush=True)
+        if stalled >= MAX_STALLED_ROUNDS:
+            raise RuntimeError(f"连续 {stalled} 轮无新增，已暂停，未导出参数。"
+                               f"缺少姿态 {sorted(TARGETS - accepted.keys())}，请检查后用 --resume 续采")
     return np.stack([accepted[k] for k in sorted(accepted)])
 
 
@@ -281,7 +298,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="预览计划，不连接 CAN（默认）")
-    mode.add_argument("--collect", action="store_true", help="一次 START 自动执行 121 姿态分批实机采集并拟合")
+    mode.add_argument("--collect", action="store_true", help="一次 START 自动循环补采至 121 组并拟合，连续三轮无新增则暂停")
     mode.add_argument("--resume", type=Path, metavar="DIR", help="实机续采同一会话，重跑仍缺点的原批次")
     mode.add_argument("--fit", type=Path, metavar="CSV", help="只拟合已有的 Hopcan RS 双向数据，不连接 CAN")
     parser.add_argument("--channel", default="can0")
