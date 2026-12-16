@@ -7,8 +7,20 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+from typing import NamedTuple
 
 import numpy as np
+
+
+class PanelText(NamedTuple):
+    en: str
+    zh: str
+
+
+class TuningError(ValueError):
+    def __init__(self, en, zh):
+        super().__init__(zh)
+        self.notice = PanelText(f"Not applied · {en}", f"未应用 · {zh}")
 
 
 @dataclass
@@ -30,23 +42,28 @@ class Tuning:
         values = np.asarray(values, dtype=float)
         size = len(ceiling)
         if size not in (7, 16) or values.shape != (size,) or not np.all(np.isfinite(values)):
-            raise ValueError(f"请输入 {size} 个有限数值")
+            raise TuningError(f"Enter {size} finite numbers.", f"请输入 {size} 个有限数值")
         if not 0 < values[-1] <= ceiling[-1]:
-            raise ValueError(f"附加力矩限幅须大于 0 且不超过 {ceiling[-1]:g} N·m")
+            raise TuningError(f"Torque limit must be above 0 and at most {ceiling[-1]:g} N·m.",
+                              f"附加力矩限幅须大于 0 且不超过 {ceiling[-1]:g} N·m")
         invalid = np.flatnonzero((values < 0) | (values > ceiling))
         if invalid.size:
             axis = ("X", "Y", "Z", "Rx", "Ry", "Rz")
-            labels = [f"固定阻尼 {a}" for a in axis]
+            labels = [PanelText(f"Fixed damping {a}", f"固定阻尼 {a}") for a in axis]
             if size == 16:
-                labels = [*(f"末端刚度 {a}" for a in axis), *labels, "阻尼比", "关节刚度", "关节阻尼"]
+                labels = [*(PanelText(f"Tool stiffness {a}", f"末端刚度 {a}") for a in axis), *labels,
+                          PanelText("Damping ratio", "阻尼比"), PanelText("Joint stiffness", "关节刚度"),
+                          PanelText("Joint damping", "关节阻尼")]
             i = invalid[0]
-            raise ValueError(f"{labels[i]} 可调范围为 0 至 {ceiling[i]:g}")
+            raise TuningError(f"{labels[i].en} must be between 0 and {ceiling[i]:g}.",
+                              f"{labels[i].zh} 可调范围为 0 至 {ceiling[i]:g}")
         if size == 7:
             if not np.any(values[:6]):
-                raise ValueError("阻尼至少需要一个正值")
+                raise TuningError("Enter at least one positive damping value.", "阻尼至少需要一个正值")
             return cls(None, values[:6], 0., 0., 0., values[-1])
         if not np.any(values[:6]) or not np.any(values[6:12]) or values[12] <= 0:
-            raise ValueError("刚度和阻尼各需至少一个正值，阻尼比须大于零")
+            raise TuningError("Use positive stiffness and damping on at least one axis each and a positive ratio.",
+                              "刚度和阻尼各需至少一个正值，阻尼比须大于零")
         return cls(values[:6], values[6:12], *values[12:])
 
     def blend(self, target, fraction):
@@ -113,35 +130,72 @@ def open_panel(initial, ceiling, mode, joint_enabled, *, joint_toggle=True):
 
 def window(channel):
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import font, ttk
 
     link = Panel(channel)
     config = link.read()
     root = tk.Tk()
+    # Small bitmap CJK fonts on X11 can render with overlapping strokes.
+    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
+        face = font.nametofont(name)
+        if root.tk.call("tk", "windowingsystem") == "x11" and face.measure("中") < 16:
+            face.configure(size=-16)
     damping_only = config["damping_only"]
-    control = "阻尼" if damping_only else "阻抗"
-    root.title(f"RS 机械臂 · {control}调参")
-    frame = ttk.Frame(root, padding=18)
+    control = PanelText("Damping", "阻尼") if damping_only else PanelText("Impedance", "阻抗")
+    modes = ("fixed", "mass")
+    chinese = False
+    captions = []
+    latest = None
+    notice = PanelText("", "")
+    serial = pending = 0
+    active = False
+
+    def tr(en, zh):
+        return zh if chinese else en
+
+    def caption(widget, en, zh):
+        captions.append((widget, PanelText(en, zh)))
+        return widget
+
+    frame = ttk.Frame(root, padding=16)
     frame.grid(sticky="nsew")
     root.columnconfigure(0, weight=1)
-    frame.columnconfigure(0, weight=1)
-    status = tk.StringVar(value="等待手动拖动就绪")
-    telemetry = tk.StringVar(value=f"附加关节力矩上限 {config['initial'][-1]:g} N·m")
-    ttk.Label(frame, textvariable=status, font=("Sans", 15, "bold")).grid(sticky="w")
-    ttk.Label(frame, textvariable=telemetry).grid(sticky="w", pady=(4, 12))
-    form = ttk.LabelFrame(frame, text="参数", padding=8)
+    frame.columnconfigure(0, weight=1, minsize=680)
+    header = ttk.Frame(frame)
+    header.grid(sticky="ew")
+    header.columnconfigure(0, weight=1)
+    status = tk.StringVar()
+    telemetry = tk.StringVar()
+    live = tk.StringVar()
+    note = tk.StringVar()
+    heading = font.nametofont("TkHeadingFont").copy()
+    heading.configure(size=12, weight="bold")
+    ttk.Label(header, textvariable=status, font=heading, wraplength=530).grid(row=0, column=0, sticky="w")
+    # Reserve the live rows while waiting for the first controller packet.
+    line = font.nametofont("TkDefaultFont").metrics("linespace")
+    header.rowconfigure(0, minsize=2 * heading.metrics("linespace") + 4)
+    frame.rowconfigure(1, minsize=(3 if damping_only else 4) * line + 18)
+    frame.rowconfigure(3, minsize=(2 if damping_only else 3) * line + 24)
+    language = ttk.Button(header, width=9, command=lambda: toggle_language())
+    language.grid(row=0, column=1, padx=(10, 0), sticky="ne")
+    ttk.Label(frame, textvariable=telemetry).grid(sticky="w", pady=(4, 10))
+    form = caption(ttk.LabelFrame(frame, padding=8), "Settings", "参数")
     form.grid(sticky="ew")
-    mode = tk.StringVar(value=config["mode"])
-    labels = ("固定阻尼", "附加力矩限幅")
-    units = "X / Y / Z 阻尼单位为 N·s/m，Rx / Ry / Rz 为 N·m·s/rad。"
+    labels = [PanelText("Fixed damping", "固定阻尼"), PanelText("Torque limit", "附加力矩限幅")]
+    units = PanelText("Damping in N·s/m for X / Y / Z and N·m·s/rad for Rx / Ry / Rz.",
+                      "X / Y / Z 阻尼单位为 N·s/m，Rx / Ry / Rz 为 N·m·s/rad。")
     if not damping_only:
-        labels = ("末端刚度", "固定阻尼", "mass 阻尼比", "关节刚度", "关节阻尼", "附加力矩限幅")
-        units = "刚度单位为 N/m、N·m/rad，阻尼单位为 N·s/m、N·m·s/rad。"
-        ttk.Label(form, text="阻尼模式").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(form, textvariable=mode, values=("fixed", "mass"), state="readonly",
-                     width=8).grid(row=0, column=1, sticky="w")
+        labels = [PanelText("Tool stiffness", "末端刚度"), labels[0], PanelText("Damping ratio", "等效质量阻尼比"),
+                  PanelText("Joint stiffness", "关节刚度"), PanelText("Joint damping", "关节阻尼"), labels[1]]
+        units = PanelText("Stiffness in N/m and N·m/rad. Damping in N·s/m and N·m·s/rad.",
+                          "刚度单位为 N/m、N·m/rad，阻尼单位为 N·s/m、N·m·s/rad。")
+        caption(ttk.Label(form), "Damping mode", "阻尼模式").grid(row=0, column=0, sticky="w")
+        mode = ttk.Combobox(form, values=modes, state="readonly", width=14, font="TkDefaultFont")
+        mode.current(modes.index(config["mode"]))
+        mode.grid(row=0, column=1, columnspan=2, sticky="w")
     for col, axis in enumerate(("X", "Y", "Z", "Rx", "Ry", "Rz"), 1):
         ttk.Label(form, text=axis).grid(row=1, column=col)
+        form.columnconfigure(col, weight=1)
     entries = []
     for i, initial in enumerate(config["initial"]):
         value = tk.StringVar(value=str(initial))
@@ -151,25 +205,29 @@ def window(channel):
         else:
             row, col = 4 + i - 12, 1
         field = ttk.Entry(form, textvariable=value, width=7)
-        field.grid(row=row, column=col, padx=2, pady=3)
+        field.grid(row=row, column=col, padx=2, pady=3, sticky="ew")
         if i in (13, 14) and not config["joint_toggle"]:
             field.state(["disabled"])
     for row, label in enumerate(labels, 2):
-        ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8))
-    ttk.Label(form, text=f"N·m / 关节，最高 {config['ceiling'][-1]:g}").grid(
+        caption(ttk.Label(form), *label).grid(row=row, column=0, sticky="w", padx=(0, 8))
+    limit = config["ceiling"][-1]
+    caption(ttk.Label(form), f"N·m per joint, max {limit:g}", f"N·m / 关节，最高 {limit:g}").grid(
         row=1 + len(labels), column=2, columnspan=5, sticky="w")
-    ttk.Label(form, text=units).grid(row=2 + len(labels), column=0, columnspan=7, sticky="w", pady=(4, 0))
-    live = tk.StringVar(value="等待控制器反馈")
+    caption(ttk.Label(form), *units).grid(row=2 + len(labels), column=0, columnspan=7, sticky="w", pady=(4, 0))
     ttk.Label(frame, textvariable=live, justify="left").grid(sticky="w", pady=10)
-    hint = "停稳后切换阻尼。" if damping_only else "停稳后开启阻抗，当前位置和姿态将成为弹簧点。"
-    ttk.Label(frame, text=hint + "关闭窗口将请求回零退出。").grid(sticky="w", pady=(0, 8))
-    note = tk.StringVar(value="")
+    hint = (PanelText("Stop before switching damping.", "停稳后切换阻尼。") if damping_only else
+            PanelText("Stop before enabling impedance to set the current pose as the reference.",
+                      "停稳后开启阻抗，当前位置和姿态将成为弹簧点。"))
+    caption(ttk.Label(frame, wraplength=640), hint.en + "\nClosing this window requests a return home and exit.",
+            hint.zh + "\n关闭窗口将请求回零退出。").grid(sticky="w", pady=(0, 8))
     actions = ttk.Frame(frame)
     actions.grid(sticky="ew")
-    serial = 0
-    pending = 0
     buttons = {}
-    active = False
+
+    def show_notice(text):
+        nonlocal notice
+        notice = text
+        note.set(tr(*notice))
 
     def submit(action):
         nonlocal serial, pending
@@ -178,100 +236,148 @@ def window(channel):
             try:
                 values = [float(v.get()) for v in entries]
                 Tuning.parse(values, config["ceiling"])
-            except (ValueError, OverflowError) as exc:
-                note.set(f"未应用 · {exc}")
+            except TuningError as exc:
+                show_notice(exc.notice)
                 return
-            packet.update(values=values, mode=mode.get())
+            except (ValueError, OverflowError):
+                show_notice(PanelText("Not applied · Enter a number in every field.", "未应用 · 每个输入框都需要填写数值"))
+                return
+            packet.update(values=values, mode=config["mode"] if damping_only else modes[mode.current()])
         serial += 1
         try:
             link.send(dict(packet, id=serial))
         except (OSError, ValueError) as exc:
-            note.set(f"发送失败 · {exc}")
+            show_notice(PanelText(f"Send failed · {exc}", f"发送失败 · {exc}"))
             return
         pending = serial
         for button in buttons.values():
             button.state(["disabled"])
-        note.set("等待控制器确认")
+        show_notice(PanelText("Waiting for controller confirmation", "等待控制器确认"))
 
-    switch = tk.StringVar(value=f"开启{control}")
-    joint_action = tk.StringVar(value="关闭六轴关节弹簧" if config["joints"] else "开启六轴关节弹簧")
-    buttons["switch"] = ttk.Button(actions, textvariable=switch, command=lambda: submit("off" if active else "on"))
-    buttons["apply"] = ttk.Button(actions, text="应用参数", command=lambda: submit("apply"))
+    buttons["switch"] = ttk.Button(actions, command=lambda: submit("off" if active else "on"))
+    buttons["apply"] = caption(ttk.Button(actions, command=lambda: submit("apply")), "Apply", "应用参数")
     if not damping_only:
-        buttons["release"] = ttk.Button(actions, text="标记松手", command=lambda: submit("release"))
+        buttons["release"] = caption(ttk.Button(actions, command=lambda: submit("release")), "Mark release", "标记松手")
     if config["joint_toggle"]:
-        buttons["toggle_joints"] = ttk.Button(actions, textvariable=joint_action, command=lambda: submit("toggle_joints"))
+        buttons["toggle_joints"] = ttk.Button(actions, command=lambda: submit("toggle_joints"))
     for col, button in enumerate(buttons.values()):
-        button.grid(row=0, column=col, padx=(0, 8))
+        button.grid(row=0, column=col, padx=(0, 6), sticky="ew")
         button.state(["disabled"])
-    ttk.Button(actions, text="回零并退出", command=root.destroy).grid(row=0, column=len(buttons))
-    ttk.Label(frame, textvariable=note).grid(sticky="w", pady=(8, 0))
+    caption(ttk.Button(actions, command=root.destroy), "Home and exit", "回零并退出").grid(row=0, column=len(buttons), sticky="ew")
+    ttk.Label(frame, textvariable=note, wraplength=640).grid(sticky="w", pady=(8, 0))
 
     def fmt(values):
         return "  ".join(f"{value:.3g}" for value in values)
 
+    def render():
+        # Only render state here. An immediate language switch must not consume an
+        # acknowledgement or overwrite edits in the form.
+        s = latest
+        buttons["switch"].configure(text=tr(("Disable " if active else "Enable ") + control.en.lower(),
+                                            ("关闭" if active else "开启") + control.zh))
+        if config["joint_toggle"]:
+            joints = s["joints"] if s and "joints" in s else config["joints"]
+            buttons["toggle_joints"].configure(text=tr("Disable joint springs", "关闭六轴关节弹簧") if joints
+                                               else tr("Enable joint springs", "开启六轴关节弹簧"))
+        if s is None:
+            status.set(tr("Starting\nWaiting for J3 and J4 to settle", "启动中\n等待 J3 和 J4 停稳"))
+            telemetry.set(tr("Added torque limit per joint", "附加关节力矩上限") + f" {config['initial'][-1]:g} N·m")
+            live.set(tr("Waiting for controller feedback", "等待控制器反馈"))
+            return
+        if "phase" in s:
+            status.set(tr(s.get("phase_en", s["phase"]), s["phase"]))
+            telemetry.set("")
+            live.set("")
+            return
+        if active:
+            damping = tr("fixed", "固定") if s["mode"] == "fixed" else tr("mass-based", "等效质量")
+            status.set(tr(f"{control.en} ON\nGravity compensation + {damping} damping",
+                          f"{control.zh} ON\n重力补偿 + {damping}阻尼"))
+        elif s["state"] == "OFF":
+            status.set(tr(f"{control.en} OFF\nGravity compensation + J3/J4 damping",
+                          f"{control.zh} OFF\n重力补偿 + J3/J4 基础阻尼"))
+        else:
+            status.set(tr("Outside limits\nGravity compensation + boundary damping", "越界支撑\n重力补偿 + 边界阻尼"))
+        feedback = s["joint3_feedback"]
+        feedback_text = tr("Unavailable", "无有效值") if feedback is None else f"{feedback:+.2f} N·m"
+        p = s["values"]
+        lines = [f"{tr('Linear speed', '线速度')} {s['speed']:.3f} m/s    {tr('Angular speed', '角速度')} {s['spin']:.3f} rad/s"]
+        if not damping_only:
+            lines.append(f"{tr('Position error', '位置偏差')} {s['mm']:.1f} mm    {tr('Orientation error', '姿态偏差')} {s['deg']:.2f}°"
+                         if active else tr("Enable impedance to set the spring reference.", "开启阻抗时记录弹簧点"))
+        lines.append(f"{tr('Added torque', '附加力矩')} {s['torque']:.3f} / {p[-1]:.3f} N·m"
+                     + (tr("    Limit reached", "    已达限幅") if s["limited"] else ""))
+        lines.append(f"{tr('J3 feedforward', 'J3 前馈指令')} {s['joint3_command']:+.2f} N·m    "
+                     f"{tr('Drive feedback', '驱动反馈')} {feedback_text}")
+        telemetry.set("\n".join(lines))
+        setting = tr("Target damping", "设定末端阻尼") if damping_only else tr("Target stiffness", "设定末端刚度")
+        summary = [f"{setting}   {fmt(p[:6])}", f"{tr('Cartesian damping', '笛卡尔阻尼')}   {fmt(s['active_d'])}"]
+        if not damping_only:
+            summary.append(f"{tr('Damping ratio', '等效质量阻尼比')} {p[12]:.3g}")
+        if config["joint_toggle"]:
+            weight = s["joint_weight"]
+            summary[-1] += (f"    {tr('Active joint stiffness', '生效关节刚度')} {p[13]*weight:.3g}"
+                            f"    {tr('Joint damping', '关节阻尼')} {p[14]*weight:.3g}")
+        live.set("\n".join(summary))
+
+    def translate():
+        root.title(tr(f"RS · {control.en} tuning", f"RS 机械臂 · {control.zh}调参"))
+        language.configure(text=tr("中文", "English"))
+        for widget, text in captions:
+            widget.configure(text=tr(*text))
+        if not damping_only:
+            selected = mode.current()
+            mode.configure(values=tr(("Fixed", "Mass-based"), ("固定", "等效质量")))
+            mode.current(selected)
+        note.set(tr(*notice))
+        render()
+
+    def toggle_language():
+        nonlocal chinese
+        chinese = not chinese
+        translate()
+
     def refresh():
-        nonlocal pending, active
-        latest = None
+        nonlocal pending, active, latest, timer
+        packet = None
         try:
             while True:
                 state = link.read()
                 if state is None:
                     break
-                latest = state
+                packet = state
         except OSError:
             root.destroy()
             return
-        if latest and "phase" in latest:
-            status.set(latest["phase"])
-            telemetry.set("")
-            live.set("")
-            note.set("请为回零留出空间，并准备好零位支撑。")
-            for button in buttons.values():
-                button.state(["disabled"])
-        elif latest:
-            s = latest
-            active = s["state"] == "ON"
-            switch.set(("关闭" if active else "开启") + control)
-            if active:
-                status.set(f"{control} ON    ·    重力补偿 + {s['mode']} 阻尼")
-            elif s["state"] == "OFF":
-                status.set(f"{control} OFF    ·    仅重力补偿")
+        if packet:
+            latest = packet
+            if "phase" in packet:
+                show_notice(PanelText("Keep the return path clear and provide support at home.",
+                                      "请为回零留出空间，并准备好零位支撑。"))
+                for button in buttons.values():
+                    button.state(["disabled"])
             else:
-                status.set("越界支撑    ·    重力补偿 + 边界阻尼")
-            feedback = s["joint3_feedback"]
-            feedback_text = "无有效值" if feedback is None else f"{feedback:+.2f} N·m"
-            p = s["values"]
-            motion = f"线速度 {s['speed']:.3f} m/s    角速度 {s['spin']:.3f} rad/s"
-            if not damping_only:
-                motion += (f"\n位置偏差 {s['mm']:.1f} mm    姿态偏差 {s['deg']:.2f}°"
-                           if active else "\n开启阻抗时记录弹簧点")
-            telemetry.set(motion + f"\n附加力矩 {s['torque']:.3f} / {p[-1]:.3f} N·m"
-                          + ("    已达限幅" if s['limited'] else "")
-                          + f"\njoint3 总指令 {s['joint3_command']:+.2f} N·m    驱动反馈 {feedback_text}")
-            summary = f"生效末端阻尼   {fmt(s['active_d'])}"
-            if damping_only:
-                summary = f"设定末端阻尼   {fmt(p[:6])}\n" + summary
-            else:
-                summary = f"设定末端刚度   {fmt(p[:6])}\n{summary}\nmass 阻尼比 {p[12]:.3g}"
-            if config["joint_toggle"]:
-                joint_action.set("关闭六轴关节弹簧" if s["joints"] else "开启六轴关节弹簧")
-                weight = s["joint_weight"]
-                summary += f"    生效关节刚度 {p[13]*weight:.3g}    关节阻尼 {p[14]*weight:.3g}"
-            live.set(summary)
-            if pending and s["ack"] >= pending:
-                pending = 0
-                note.set(s["message"])
-            if not pending:
-                for action, button in buttons.items():
-                    allowed = active or (s["state"] == "OFF" and action in ("switch", "apply"))
-                    button.state(["!disabled"] if allowed else ["disabled"])
-        root.after(80, refresh)
+                active = packet["state"] == "ON"
+                if pending and packet["ack"] >= pending:
+                    pending = 0
+                    show_notice(PanelText(packet.get("message_en", packet["message"]), packet["message"]))
+                if not pending:
+                    for action, button in buttons.items():
+                        allowed = active or (packet["state"] == "OFF" and action in ("switch", "apply"))
+                        button.state(["!disabled"] if allowed else ["disabled"])
+            render()
+        timer = root.after(80, refresh)
 
+    translate()
     root.update_idletasks()
+    # Keep the language and exit buttons in place when shorter captions replace English.
+    for col in range(len(buttons) + 1):
+        actions.columnconfigure(col, minsize=actions.grid_bbox(col, 0)[2] + 8)
+    root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
     link.send("ready")
     channel.setblocking(False)
-    root.after(80, refresh)
+    timer = root.after(80, refresh)
+    root.bind("<Destroy>", lambda event: root.after_cancel(timer) if event.widget is root else None)
     root.mainloop()
 
 

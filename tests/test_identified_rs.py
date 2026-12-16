@@ -43,10 +43,11 @@ def test_custom_export_rejects_flipped_axis(tmp_path):
 
 @pytest.mark.parametrize("variant, expected", [
     ("static", [.0059718157, 4.8495039598, 2.9934216968, 1.8712742733, -.0401760520, .0007200497]),
+    ("static-121", [.0300929664, 4.8408056232, 2.9538964114, 1.8377205160, -.0402801417, .0042841284]),
     ("static-no-offset", [0., 4.7961942912, 3.0549371593, 1.8700356265, -.0396047081, -.0012360259]),
 ])
 def test_static_rs_matches_hopcan_at_drift_pose_without_changing_inertia(variant, expected):
-    # Reference from hopcan make_gravity with the corresponding 112-pose file.
+    # Reference from hopcan make_gravity with the corresponding fit.
     q = np.radians([1.8, 25., 82., -29.5, 5., -1.45])
     model = load_identified_rs_model(load_robot_model("urdf/RS/urdf/ReBot_Arm_RS.urdf"))
     data = model.createData()

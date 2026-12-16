@@ -9,10 +9,11 @@ import pinocchio as pin
 from .identified_rs import DEFAULT_RS_IDENTIFICATION
 
 
-# Same 112 paired poses, two independent hopcan robust_wls fits. The offset-free
-# fit has different gravity coefficients and cannot be obtained by dropping b.
+# The 121-pose fit adds nine folded poses to the original 112. Each fit
+# uses its own gravity columns and bias, including the offset-free refit.
 STATIC_RS_FITS = {
     "static": ("rs_static_112.npz", "281fde8058a44fdc372d7e83c61fe5169e7afb56bb3a28f9d30daf06bb8b4562"),
+    "static-121": ("rs_static_121.npz", "7b758890fd84f6d4ee94ba0dd625515f42e30f3d022c19b0e2ef71c5d92d1b07"),
     "static-no-offset": ("rs_static_112_no_offset.npz", "9490adedbcf3aeb010378b713899379c4be3e1b3e9c6991980b8bac993db090b"),
 }
 
