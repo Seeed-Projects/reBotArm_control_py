@@ -28,6 +28,7 @@ from reBotArm_control_py.controllers.cartesian_damping import (
     effective_mass_damping, impedance_torque_from_error,
 )
 from reBotArm_control_py.dynamics import compute_generalized_gravity
+from reBotArm_control_py.dynamics.hopcan_rs import load_fused_rs_model
 from reBotArm_control_py.dynamics.identified_rs import DEFAULT_RS_IDENTIFICATION, load_identified_rs_model
 from reBotArm_control_py.dynamics.static_rs import STATIC_RS_FITS, load_custom_rs_gravity, load_rs_static_gravity
 from reBotArm_control_py.kinematics import get_arm_joint_count, load_robot_model, pad_q_for_model
@@ -966,6 +967,8 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
     parser.add_argument("--damping-ratio", type=float, help="等效质量模式的目标阻尼比")
     parser.add_argument("--joint-impedance", action=argparse.BooleanOptionalAction, default=False, help="开启末端阻抗并叠加 joint1 至 joint6 各自的弹簧和阻尼")
     gravity = parser.add_mutually_exclusive_group()
+    gravity.add_argument("--params", type=Path, metavar="NPZ_OR_DIR",
+                         help="使用案例 13 的 RS 两阶段融合 NPZ 或其目录，静态重力 + 动态惯量")
     gravity.add_argument("--gravity-npz", type=Path, metavar="FILE",
                          help="仅本次使用案例 13 生成的 RS 实机静态辨识 NPZ，默认仍用内置 121 姿态版")
     gravity.add_argument("--gravity-model", choices=(*STATIC_RS_FITS, "dynamics"),
@@ -1023,7 +1026,11 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
     gravity_fn = None
     try:
         model = load_identified_rs_model(model, export)
-        if args.gravity_npz is not None:
+        if args.params is not None:
+            export = args.params.expanduser().resolve()
+            model, gravity_fn, digest = load_fused_rs_model(model, export)
+            args.gravity_model = f"fused-{digest[:12]}"
+        elif args.gravity_npz is not None:
             args.gravity_npz = args.gravity_npz.expanduser().resolve()
             gravity_fn, digest = load_custom_rs_gravity(model, args.gravity_npz)
             args.gravity_model = f"custom-{digest[:12]}"
@@ -1039,6 +1046,8 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
     print(f"RS 动力学模型 · {export}")
     if gravity_fn is None:
         print("重力前馈 · dynamics · 动力学模型重力项")
+    elif args.params is not None:
+        print(f"重力前馈 · {args.gravity_model} · Hopcan 内嵌静态重力 · 动态惯量用于等效质量阻尼 · 摩擦前馈关闭")
     elif args.gravity_npz is not None:
         print(f"重力前馈 · {args.gravity_model} · RS 自定义静态参数 · {args.gravity_npz}")
     else:

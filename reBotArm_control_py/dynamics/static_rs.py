@@ -79,11 +79,11 @@ def _validate_custom(fit):
         raise ValueError("静态偏置与拟合系数不一致")
 
 
-def load_custom_rs_gravity(model: pin.Model, path):
-    """Return the validated gravity function and SHA-256 of the same NPZ bytes."""
+def read_rs_fit(path):
+    """Load one small numeric Hopcan fit. Never follow paths embedded in the archive."""
     path = Path(path).expanduser()
     if not path.is_file() or path.suffix.lower() != ".npz":
-        raise ValueError(f"找不到静态辨识 NPZ 文件：{path}")
+        raise ValueError(f"找不到辨识 NPZ 文件：{path}")
     # Hopcan's numeric fits are only a few KiB. Bound both packed and unpacked size.
     with path.open("rb") as stream:
         raw = stream.read(1024 * 1024 + 1)
@@ -93,12 +93,25 @@ def load_custom_rs_gravity(model: pin.Model, path):
                     or len(set(archive.namelist())) != len(archive.namelist())):
                 raise ValueError("参数包过大或含重复字段")
         with np.load(BytesIO(raw), allow_pickle=False) as fit:
-            _validate_custom(fit)
-            gravity = _bind(model, fit)
+            return dict(fit), sha256(raw).hexdigest()
     except (BadZipFile, EOFError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         raise ValueError(f"无法使用 {path}：{exc}") from exc
+
+
+def bind_rs_gravity(model, fit):
+    gravity = _bind(model, fit)
     zero_tau = gravity(np.zeros(6))
     if (not np.all(np.isfinite(zero_tau) & (np.abs(zero_tau) <= model.effortLimit))
             or zero_tau[2] <= 0 or zero_tau[3] <= 0):
         raise ValueError("RS 零位补偿力矩超限或 J3/J4 方向不符")
-    return gravity, sha256(raw).hexdigest()
+    return gravity
+
+
+def load_custom_rs_gravity(model: pin.Model, path):
+    """Return the validated gravity function and SHA-256 of the same NPZ bytes."""
+    fit, digest = read_rs_fit(path)
+    try:
+        _validate_custom(fit)
+        return bind_rs_gravity(model, fit), digest
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"无法使用 {path}：{exc}") from exc

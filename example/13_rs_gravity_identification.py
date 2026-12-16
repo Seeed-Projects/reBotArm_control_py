@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B601-RS empty-gripper static gravity calibration with the original Hopcan scripts."""
+"""B601-RS empty-gripper static and dynamic identification with the original Hopcan scripts."""
 
 import argparse
 import csv
@@ -21,8 +21,9 @@ import pinocchio as pin
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from example import rs_dynamic_identification as dynamic
 from reBotArm_control_py.actuator import load_cfg
-from reBotArm_control_py.dynamics.identified_rs import load_identified_rs_model
+from reBotArm_control_py.dynamics.identified_rs import DEFAULT_RS_IDENTIFICATION, load_identified_rs_model
 from reBotArm_control_py.dynamics.static_rs import load_custom_rs_gravity, load_rs_static_gravity
 from reBotArm_control_py.kinematics import load_robot_model
 
@@ -34,7 +35,8 @@ HEADER = ["timestamp"] + [prefix + name for prefix in ("", "t_", "dir_") for nam
 PLAN_HEADER = ["order", "source_index"] + ["q_" + name for name in JOINTS]
 TARGETS = set(range(1, 122))
 MAX_STALLED_ROUNDS = 3
-ENV = dict(os.environ, MPLBACKEND="Agg", OPENBLAS_NUM_THREADS="1", PYTHONUNBUFFERED="1")
+ENV = dict(os.environ, MPLBACKEND="Agg", OPENBLAS_NUM_THREADS="1", PYTHONUNBUFFERED="1",
+           PYTHONDONTWRITEBYTECODE="1")
 
 
 def read_routes():
@@ -119,6 +121,10 @@ def run_collector(channel, folder, rows):
     cmd = [sys.executable, "src/rebot_arm_collect_data.py", "--model", "rs",
            "--transport", "pcan", "--channel", channel, "--plan", str(plan),
            "--out", str(folder / "raw.csv"), "--vmax", "0.30", "--max-poses", "0"]
+    run_motion(channel, folder, cmd, UPSTREAM)
+
+
+def run_motion(channel, folder, cmd, source):
     wait_until_ready(channel)
     interrupted = False
 
@@ -134,7 +140,7 @@ def run_collector(channel, folder, rows):
     with log_path.open("xb") as log, log_path.open("rb") as monitor:
         previous = signal.signal(signal.SIGINT, on_interrupt)
         try:
-            with subprocess.Popen(cmd, cwd=UPSTREAM, env=ENV, stdout=log, stderr=subprocess.STDOUT) as child:
+            with subprocess.Popen(cmd, cwd=source, env=ENV, stdout=log, stderr=subprocess.STDOUT) as child:
                 while child.poll() is None:
                     print(monitor.read().decode("utf-8", errors="replace"), end="", flush=True)
                     time.sleep(.15)
@@ -289,31 +295,64 @@ def fit(pairs, work, output, model):
     with output.open("xb") as stream:
         stream.write(raw)
     print(f"已导出 {output} · custom-{digest[:12]}")
-    print("以下两条命令任选一条离线检查，去掉 --dry-run 才会启动实机：")
+    print("仅使用静态重力的离线检查命令")
     for script in ("11_rs_hand_guided_damping.py", "12_rs_cartesian_impedance.py"):
         print(shlex.join([sys.executable, str(ROOT / "example" / script), "--gravity-npz", str(output), "--dry-run"]))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true", help="预览计划，不连接 CAN（默认）")
-    mode.add_argument("--collect", action="store_true", help="一次 START 自动循环补采至 121 组并拟合，连续三轮无新增则暂停")
-    mode.add_argument("--resume", type=Path, metavar="DIR", help="实机续采同一会话，重跑仍缺点的原批次")
+    mode.add_argument("--collect", "--static", action="store_true", help="静态采集，自动循环补采至 121 组")
+    mode.add_argument("--all", action="store_true", help="先做静力学，再用本轮结果做动力学辨识")
+    mode.add_argument("--dynamic", action="store_true", help="动态激励训练及验证，默认锁定内置 121 姿态重力")
     mode.add_argument("--fit", type=Path, metavar="CSV", help="只拟合已有的 Hopcan RS 双向数据，不连接 CAN")
+    mode.add_argument("--fit-dynamic", nargs=2, type=Path, metavar=("TRAIN", "VAL"),
+                      help="离线融合已有 Hopcan RS 训练和验证记录 NPZ，不连接 CAN")
+    parser.add_argument("--dry-run", action="store_true", help="仅预览计划，不连接 CAN（无模式时默认）")
+    parser.add_argument("--resume", type=Path, metavar="DIR", help="续采静态会话，可与 --all 合用")
+    parser.add_argument("--static-params", type=Path, help="为动态阶段指定本机静力学 NPZ")
+    parser.add_argument("--hopcan-dir", type=Path, default=dynamic.HOPCAN_DIR, help="Hopcan 动力学原仓库")
+    parser.add_argument("--speed", type=float, default=.5, help="动态轨迹倍速，默认 0.5，最大 1")
     parser.add_argument("--channel", default="can0")
-    parser.add_argument("--output", type=Path, default=ROOT / "calibration/rs_gravity.npz")
+    parser.add_argument("--output", type=Path, help="另存为新 NPZ，--all 时指定最终融合文件")
     args = parser.parse_args()
-    live = args.collect or args.resume is not None
+    if args.resume and (args.dynamic or args.fit or args.fit_dynamic):
+        parser.error("--resume 仅用于静态采集或 --all")
+    if args.static_params and not (args.dynamic or args.fit_dynamic):
+        parser.error("--static-params 仅用于 --dynamic 或 --fit-dynamic")
+    if not 0 < args.speed <= 1:
+        parser.error("--speed 必须在 (0, 1] 内")
+    if args.dry_run and (args.fit or args.fit_dynamic):
+        parser.error("离线拟合与轨迹预览请选择一种")
+    args.hopcan_dir = args.hopcan_dir.expanduser().resolve()
+    return args
+
+
+def main():
+    args = parse_args()
+    use_dynamic = bool(args.all or args.dynamic or args.fit_dynamic)
+    use_static = bool(args.collect or args.all or args.resume or args.fit)
+    preview = args.dry_run or not (use_static or use_dynamic)
     try:
         routes = read_routes()
         model = load_identified_rs_model(load_robot_model(load_cfg("rebotarm_rs.yaml")["urdf_path"]))
-        output = args.output.expanduser().resolve()
-        if not live and not args.fit:
-            print("离线预览 · 121 姿态（基础 100 + J3 12 + 折叠 9）· 原路线含过渡和补采")
-            for name, rows in routes.items():
-                print(f"{name} · {len(rows)} 个位置")
-            print(f"{PLAN}\n输出 {output} · 实机采集需显式 --collect")
+        default = "rs/" + dynamic.FUSED_NAME if use_dynamic else "rs_gravity.npz"
+        output = (args.output or ROOT / "calibration" / default).expanduser().resolve()
+        source = (args.static_params or DEFAULT_RS_IDENTIFICATION.parent / "rs_static_121.npz").expanduser().resolve()
+        if use_static or not use_dynamic:
+            print("121 姿态（基础 100 + J3 12 + 折叠 9）· 原路线含过渡和补采")
+            if preview:
+                for name, rows in routes.items():
+                    print(f"{name} · {len(rows)} 个位置")
+                print(PLAN)
+        if use_dynamic:
+            print("动态辨识锁定静态重力 ·", "本轮实测结果" if args.all else source, flush=True)
+            if not args.all:
+                load_custom_rs_gravity(model, source)
+            dynamic.preview(args, model, ENV)
+        if preview:
+            print(f"离线预览 · 不连接 CAN · 计划输出 {output}")
             return 0
         if output.suffix.lower() != ".npz" or output.exists() or ROOT / "urdf" in output.parents:
             raise ValueError("请用 --output 指定 urdf 目录外的新 .npz 文件，不覆盖现有参数")
@@ -325,17 +364,41 @@ def main():
             work = ROOT / "logs/rs_gravity_identification" / stamp
             work.mkdir(parents=True)
         print("会话目录", work, flush=True)
-        if live:
-            print("同机续采命令", shlex.join([sys.executable, str(Path(__file__).resolve()), "--resume",
-                                        str(work), "--channel", args.channel, "--output", str(output)]))
-            pairs = collect(args.channel, work, routes, bool(args.resume))
-        else:
-            pairs = read_pairs(args.fit.expanduser())
-        results = work / ("fit_" + stamp)
-        results.mkdir()
-        fit(pairs, results, output, model)
+        script = str(Path(__file__).resolve())
+        if use_static:
+            if args.fit:
+                pairs = read_pairs(args.fit.expanduser())
+            else:
+                resume = [sys.executable, script, "--resume", str(work), "--channel", args.channel,
+                          "--output", str(output)]
+                if args.all:
+                    resume.extend(["--all", "--speed", str(args.speed), "--hopcan-dir", str(args.hopcan_dir)])
+                print("同机续采命令", shlex.join(resume))
+                pairs = collect(args.channel, work, routes, bool(args.resume))
+            results = work / ("fit_" + stamp)
+            results.mkdir()
+            source = results / "rs_gravity.npz" if args.all else output
+            fit(pairs, results, source, model)
+        if use_dynamic:
+            folder = work / ("dynamic_" + stamp)
+            folder.mkdir()
+            gravity = dynamic.snapshot_gravity(model, source, folder / "rs_gravity.npz",
+                                               builtin=not args.all and args.static_params is None)
+            if args.fit_dynamic:
+                records = [p.expanduser().resolve() for p in args.fit_dynamic]
+            else:
+                print("复用本轮静态结果的动态采集命令", shlex.join([
+                    sys.executable, script, "--dynamic", "--static-params", str(gravity),
+                    "--hopcan-dir", str(args.hopcan_dir), "--channel", args.channel,
+                    "--speed", str(args.speed), "--output", str(output)]))
+                records = dynamic.collect_dynamic(args, folder, run_motion)
+            print("仅重新拟合（不连接 CAN）", shlex.join([
+                sys.executable, script, "--fit-dynamic", *map(str, records), "--static-params", str(gravity),
+                "--hopcan-dir", str(args.hopcan_dir), "--output", str(output)]), flush=True)
+            dynamic.fit_dynamic(args, model, gravity, records, folder, output, ENV)
         return 0
-    except (KeyboardInterrupt, EOFError, OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (KeyboardInterrupt, EOFError, OSError, ValueError, TypeError, KeyError, RuntimeError,
+            subprocess.CalledProcessError) as exc:
         print(f"未完成 · {exc or '已中断'}", file=sys.stderr)
         return 1
 

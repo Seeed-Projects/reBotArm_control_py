@@ -12,3 +12,6 @@ dependencies = [
     "matplotlib>=3.10.0",
     "motorbridge==0.6.1",
 ]
+
+[project.optional-dependencies]
+identification = ["scipy>=1.15.3,<1.16"]
