@@ -45,6 +45,7 @@ class ExampleStartupTests(TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.csv = Path(folder.name) / "trial.csv"
+        self.enter_patch(ab, "LOCAL_RS_URDF", self.csv.with_name("default.urdf"))
         self.run_args = (self.args, cfg, model, model.getFrameId(cfg["end_effector_frame"]), joints, self.csv)
 
     def enter_patch(self, module, name, value):
@@ -375,6 +376,18 @@ class ExampleStartupTests(TestCase):
                     self.assertEqual(args.ui, "--no-ui" not in flags)
                     self.assertEqual(args.start_on, "--start-on" in flags)
                     self.assertEqual(args.torque_limit, limit)
+
+    def test_local_default_and_explicit_override(self):
+        ab.LOCAL_RS_URDF.write_bytes(ab.DEFAULT_RS_URDF.read_bytes())
+        for flags, expected in (([], ab.LOCAL_RS_URDF), (["--urdf", str(ab.DEFAULT_RS_URDF)], ab.DEFAULT_RS_URDF),
+                                (["--gravity-model", "static-121"], None)):
+            with patch.object(ab.sys, "argv", ["example", "--preflight", *flags]), patch.object(ab, "run") as run:
+                self.assertEqual(ab.main(), 0)
+                self.assertEqual(run.call_args.args[0].urdf, expected)
+        ab.LOCAL_RS_URDF.write_text("invalid")
+        with patch.object(ab.sys, "argv", ["example", "--dry-run"]), self.assertRaises(SystemExit) as error:
+            ab.main()
+        self.assertEqual(error.exception.code, 2)
 
     def test_missing_default_urdf_stops_before_can_without_npz_fallback(self):
         with patch.object(ab.sys, "argv", ["example"]), \

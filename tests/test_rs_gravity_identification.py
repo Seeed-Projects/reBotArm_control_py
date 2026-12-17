@@ -203,13 +203,12 @@ def test_reject_invalid_custom_npz(key, value, tmp_path, model):
 
 
 @pytest.mark.parametrize("script", ["11_rs_hand_guided_damping.py", "12_rs_cartesian_impedance.py"])
-def test_example_cli_default_custom_and_conflict(script):
+def test_example_cli_bundled_custom_and_conflict(script):
     cmd = [sys.executable, str(cal.ROOT / "example" / script), "--dry-run"]
     custom = ["--gravity-npz", str(BUILTIN / "rs_static_112.npz")]
     bundled = BUILTIN / "ReBot_Arm_RS_121.urdf"
-    default = subprocess.check_output(cmd, text=True)
+    default = subprocess.check_output(cmd + ["--urdf", str(bundled)], text=True)
     assert str(bundled) in default and "urdf-static-" in default
-    assert default == subprocess.check_output(cmd + ["--urdf", str(bundled)], text=True)
     legacy = subprocess.check_output(cmd + ["--gravity-model", "static-121"], text=True)
     assert "rs_static_121.npz" in legacy
     assert default.split("零位重力前馈 ")[1] == legacy.split("零位重力前馈 ")[1]

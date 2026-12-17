@@ -19,6 +19,7 @@ JOINTS = " ".join(f"joint{i}" for i in range(1, 7))
 STATIC = {"static_idx_g": 10, "static_pi_g": 10, "static_offset": 6}
 DYNAMIC = {"base_cols": 36, "beta_inertial": 36, "pi_phys": 60, "fv": 6, "fc": 6}
 TEMPLATE = DEFAULT_RS_IDENTIFICATION.with_name("rebot_rs.urdf")
+LOCAL_RS_URDF = Path(__file__).resolve().parents[2] / "calibration/rs/default.urdf"
 
 
 def _checksum(root):

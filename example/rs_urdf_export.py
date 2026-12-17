@@ -12,7 +12,7 @@ import pinocchio as pin
 
 from reBotArm_control_py.actuator import load_cfg
 from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, bind_fused_rs_model
-from reBotArm_control_py.dynamics.rs_urdf import TEMPLATE, encode_rs_urdf, load_rs_urdf
+from reBotArm_control_py.dynamics.rs_urdf import LOCAL_RS_URDF, TEMPLATE, encode_rs_urdf, load_rs_urdf
 from reBotArm_control_py.dynamics.static_rs import load_custom_rs_gravity, read_rs_fit
 from reBotArm_control_py.kinematics import load_robot_model
 
@@ -73,3 +73,8 @@ def publish(model, source, output, env, *, hopcan=None, expected_digest=None):
     print("以下为离线检查命令，去掉 --dry-run 才会连接实机。")
     for script in ("11_rs_hand_guided_damping.py", "12_rs_cartesian_impedance.py"):
         print(shlex.join([sys.executable, str(Path(__file__).with_name(script)), "--urdf", str(target), "--dry-run"]))
+    if target == LOCAL_RS_URDF:
+        print("已设为案例 11、12 的本机默认模型。")
+    else:
+        print("确认适用于本机后，可复制以下命令设为案例 11、12 的默认模型（会替换本机默认文件）")
+        print(shlex.join(["install", "-Dm644", "--", str(target), str(LOCAL_RS_URDF)]))

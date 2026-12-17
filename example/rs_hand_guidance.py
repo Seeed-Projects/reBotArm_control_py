@@ -28,7 +28,7 @@ from reBotArm_control_py.controllers.cartesian_damping import (
     effective_mass_damping, impedance_torque_from_error,
 )
 from reBotArm_control_py.dynamics import compute_generalized_gravity
-from reBotArm_control_py.dynamics.rs_urdf import load_rs_urdf
+from reBotArm_control_py.dynamics.rs_urdf import LOCAL_RS_URDF, load_rs_urdf
 from reBotArm_control_py.dynamics.hopcan_rs import load_fused_rs_model
 from reBotArm_control_py.dynamics.identified_rs import DEFAULT_RS_IDENTIFICATION, load_identified_rs_model
 from reBotArm_control_py.dynamics.static_rs import STATIC_RS_FITS, load_custom_rs_gravity, load_rs_static_gravity
@@ -970,7 +970,7 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
     parser.add_argument("--joint-impedance", action=argparse.BooleanOptionalAction, default=False, help="开启末端阻抗并叠加 joint1 至 joint6 各自的弹簧和阻尼")
     gravity = parser.add_mutually_exclusive_group()
     gravity.add_argument("--urdf", type=Path, metavar="FILE",
-                         help=f"直接加载 RS 扩展 URDF，未指定模型时使用内置 {DEFAULT_RS_URDF.name}")
+                         help=f"指定 RS 扩展 URDF，默认先找 calibration/rs/default.urdf，未设置时用 {DEFAULT_RS_URDF.name}")
     gravity.add_argument("--params", type=Path, metavar="NPZ_OR_DIR",
                          help="使用案例 13 的 RS 两阶段融合 NPZ 或其目录，静态重力 + 动态惯量")
     gravity.add_argument("--gravity-npz", type=Path, metavar="FILE",
@@ -1026,12 +1026,17 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
 
     cfg = load_cfg("rebotarm_rs.yaml")
     model = load_robot_model(cfg["urdf_path"])
-    # Apply the default only when no alternative calibration was selected.
-    if all(value is None for value in (args.urdf, args.params, args.gravity_npz,
-                                       args.gravity_model, args.identified_dynamics)):
-        args.urdf = DEFAULT_RS_URDF
     gravity_fn = None
     try:
+        if all(value is None for value in (args.urdf, args.params, args.gravity_npz,
+                                           args.gravity_model, args.identified_dynamics)):
+            # A broken link or unreadable local calibration must not select a different arm's fit.
+            try:
+                LOCAL_RS_URDF.lstat()
+            except FileNotFoundError:
+                args.urdf = DEFAULT_RS_URDF
+            else:
+                args.urdf = LOCAL_RS_URDF
         if args.urdf is not None:
             export = args.urdf.expanduser().resolve()
             model, gravity_fn, kind, digest = load_rs_urdf(model, export)
