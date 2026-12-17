@@ -370,10 +370,21 @@ class ExampleStartupTests(TestCase):
                         patch.object(ab.sys.stdin, "isatty", return_value=True), patch.object(ab, "run") as run:
                     self.assertEqual(ab.main(impedance=impedance, default_impedance_limit=1.5), 0)
                     args = run.call_args.args[0]
-                    self.assertEqual(args.gravity_model, "static-121")
+                    self.assertEqual(args.urdf, ab.DEFAULT_RS_URDF)
+                    self.assertRegex(args.gravity_model, r"^urdf-static-[0-9a-f]{12}$")
                     self.assertEqual(args.ui, "--no-ui" not in flags)
                     self.assertEqual(args.start_on, "--start-on" in flags)
                     self.assertEqual(args.torque_limit, limit)
+
+    def test_missing_default_urdf_stops_before_can_without_npz_fallback(self):
+        with patch.object(ab.sys, "argv", ["example"]), \
+                patch.object(ab, "DEFAULT_RS_URDF", self.csv.with_suffix(".urdf")), \
+                patch.object(ab, "load_identified_rs_model") as legacy, \
+                patch.object(ab, "run") as run, self.assertRaises(SystemExit) as error:
+            ab.main()
+        self.assertEqual(error.exception.code, 2)
+        legacy.assert_not_called()
+        run.assert_not_called()
 
     def test_damping_panel_edits_while_off_and_switches_without_impedance_log(self):
         self.args.ui = True

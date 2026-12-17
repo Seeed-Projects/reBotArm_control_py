@@ -206,7 +206,13 @@ def test_reject_invalid_custom_npz(key, value, tmp_path, model):
 def test_example_cli_default_custom_and_conflict(script):
     cmd = [sys.executable, str(cal.ROOT / "example" / script), "--dry-run"]
     custom = ["--gravity-npz", str(BUILTIN / "rs_static_112.npz")]
-    assert "static-121" in subprocess.check_output(cmd, text=True)
+    bundled = BUILTIN / "ReBot_Arm_RS_121.urdf"
+    default = subprocess.check_output(cmd, text=True)
+    assert str(bundled) in default and "urdf-static-" in default
+    assert default == subprocess.check_output(cmd + ["--urdf", str(bundled)], text=True)
+    legacy = subprocess.check_output(cmd + ["--gravity-model", "static-121"], text=True)
+    assert "rs_static_121.npz" in legacy
+    assert default.split("零位重力前馈 ")[1] == legacy.split("零位重力前馈 ")[1]
     assert "custom-281fde8058a4" in subprocess.check_output(cmd + custom, text=True)
     assert subprocess.run(cmd + custom + ["--gravity-model", "static-121"], capture_output=True).returncode == 2
 

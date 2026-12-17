@@ -21,18 +21,18 @@ The current RS URDF uses measured masses and centers of mass. The model totals 6
 
 ## RS gravity calibration
 
-Examples 11 and 12 default to the bundled 121-pose gravity fit. [Example 13](example/13_rs_gravity_identification.py) uses the [original Hopcan scripts](third_party/hopcan_static/README.md) and the same 121 target poses to fit an individual B601-RS with its stock empty gripper. Preview the plan offline with `.venv/bin/python example/13_rs_gravity_identification.py --dry-run`. Review the [collection instructions](README_zh.md#示例-13--rs-静力学与动力学两阶段辨识) before any hardware run. Enter `START` once to repeat batches with missing targets until all 121 pairs are collected. Three consecutive rounds without a new valid pair pause collection. Use `--resume` with the session directory to continue. The collector enables all seven motors and automatically restarts after each return to zero or cooldown. Keep the workspace clear and the emergency stop attended throughout. The upstream script bypasses SDK temperature monitoring.
+Examples 11 and 12 load the bundled `urdf/RS/identified/ReBot_Arm_RS_121.urdf` by default, including gravity, six joint offsets and inertia. [Example 13](example/13_rs_gravity_identification.py) uses the [original Hopcan scripts](third_party/hopcan_static/README.md) and the same 121 target poses to fit an individual B601-RS with its stock empty gripper. Preview the plan offline with `.venv/bin/python example/13_rs_gravity_identification.py --dry-run`. Review the [collection instructions](README_zh.md#示例-13--rs-静力学与动力学两阶段辨识) before any hardware run. Enter `START` once to repeat batches with missing targets until all 121 pairs are collected. Three consecutive rounds without a new valid pair pause collection. Use `--resume` with the session directory to continue. The collector enables all seven motors and automatically restarts after each return to zero or cooldown. Keep the workspace clear and the emergency stop attended throughout. The upstream script bypasses SDK temperature monitoring.
 
 Example 13 automatically exports a single extended URDF after fitting. Use `calibration/rs_gravity.urdf` for a new static fit or `calibration/rs/ReBot_Arm_RS_identified.urdf` for a two-stage fit. By default, both workflows keep the NPZ as well. Use `--output calibration/my_rs.urdf` to publish only the URDF. Existing exports are never overwritten.
 
 The bundled [121-pose URDF](urdf/RS/identified/ReBot_Arm_RS_121.urdf) is ready to use. Check both examples offline with the commands below. To regenerate a copy in `calibration/rs/`, run `.venv/bin/python example/13_rs_gravity_identification.py --export-urdf`. To convert an existing fit, pass its NPZ path after `--export-urdf`. Converting a two-stage fit requires the Hopcan checkout described below.
 
 ```bash
-.venv/bin/python example/11_rs_hand_guided_damping.py --urdf urdf/RS/identified/ReBot_Arm_RS_121.urdf --dry-run
-.venv/bin/python example/12_rs_cartesian_impedance.py --urdf urdf/RS/identified/ReBot_Arm_RS_121.urdf --dry-run
+.venv/bin/python example/11_rs_hand_guided_damping.py --dry-run
+.venv/bin/python example/12_rs_cartesian_impedance.py --dry-run
 ```
 
-Copy just the URDF to another SDK installation. The six-axis fixed-gripper model needs no external meshes. The `<rebot_identification>` extension preserves the independent gravity fit, six joint offsets and inertia data. Standard URDF readers ignore the extension and cannot reproduce the full gravity compensation. Examples 11 and 12 check the model and checksum before connecting to CAN. Omitting `--urdf` restores the default. Existing static NPZ files still work with `--gravity-npz`.
+Copy just the URDF to another SDK installation. The six-axis fixed-gripper model needs no external meshes. The `<rebot_identification>` extension preserves the independent gravity fit, six joint offsets and inertia data. Standard URDF readers ignore the extension and cannot reproduce the full gravity compensation. Examples 11 and 12 check the model and checksum before connecting to CAN. If the default URDF is missing or invalid, startup stops before connecting to CAN. Use `--urdf FILE` to select another extended URDF, `--gravity-model static-121` for the original bundled NPZ or `--gravity-npz FILE` for a custom static NPZ.
 
 ### Optional two-stage identification
 

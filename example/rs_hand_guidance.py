@@ -36,6 +36,7 @@ from reBotArm_control_py.kinematics import get_arm_joint_count, load_robot_model
 from reBotArm_control_py.trajectory.sampler import TrajProfile, _apply_profile
 
 
+DEFAULT_RS_URDF = DEFAULT_RS_IDENTIFICATION.with_name("ReBot_Arm_RS_121.urdf")
 HOLD_SECONDS = 1.0
 IMPEDANCE_RELEASE_SECONDS = 0.5
 # Keep the two pitch joints damped even when the Cartesian controller is OFF.
@@ -969,13 +970,13 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
     parser.add_argument("--joint-impedance", action=argparse.BooleanOptionalAction, default=False, help="开启末端阻抗并叠加 joint1 至 joint6 各自的弹簧和阻尼")
     gravity = parser.add_mutually_exclusive_group()
     gravity.add_argument("--urdf", type=Path, metavar="FILE",
-                         help="直接加载案例 13 导出的 RS 扩展 URDF（含静态重力、偏置和惯量）")
+                         help=f"直接加载 RS 扩展 URDF，未指定模型时使用内置 {DEFAULT_RS_URDF.name}")
     gravity.add_argument("--params", type=Path, metavar="NPZ_OR_DIR",
                          help="使用案例 13 的 RS 两阶段融合 NPZ 或其目录，静态重力 + 动态惯量")
     gravity.add_argument("--gravity-npz", type=Path, metavar="FILE",
-                         help="仅本次使用案例 13 生成的 RS 实机静态辨识 NPZ，默认仍用内置 121 姿态版")
+                         help="仅本次使用案例 13 生成的 RS 实机静态辨识 NPZ")
     gravity.add_argument("--gravity-model", choices=(*STATIC_RS_FITS, "dynamics"),
-                         help="static-121 默认使用 121 姿态带偏置版，static 使用 112 姿态带偏置版，"
+                         help="static-121 使用内置 121 姿态带偏置 NPZ，static 使用 112 姿态带偏置版，"
                               "static-no-offset 使用 112 姿态无偏置版，dynamics 使用原动力学模型")
     gravity.add_argument("--identified-dynamics", nargs="?", type=Path, const=DEFAULT_RS_IDENTIFICATION,
                          metavar="YAML", help="沿用原动力学模型的重力项，可指定 joint_dynamics.yaml")
@@ -1025,7 +1026,10 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
 
     cfg = load_cfg("rebotarm_rs.yaml")
     model = load_robot_model(cfg["urdf_path"])
-    export = args.identified_dynamics or DEFAULT_RS_IDENTIFICATION
+    # Apply the default only when no alternative calibration was selected.
+    if all(value is None for value in (args.urdf, args.params, args.gravity_npz,
+                                       args.gravity_model, args.identified_dynamics)):
+        args.urdf = DEFAULT_RS_URDF
     gravity_fn = None
     try:
         if args.urdf is not None:
@@ -1033,6 +1037,7 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
             model, gravity_fn, kind, digest = load_rs_urdf(model, export)
             args.gravity_model = f"urdf-{kind}-{digest[:12]}"
         else:
+            export = args.identified_dynamics or DEFAULT_RS_IDENTIFICATION
             model = load_identified_rs_model(model, export)
             if args.params is not None:
                 export = args.params.expanduser().resolve()
@@ -1043,7 +1048,7 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
                 gravity_fn, digest = load_custom_rs_gravity(model, args.gravity_npz)
                 args.gravity_model = f"custom-{digest[:12]}"
             else:
-                args.gravity_model = args.gravity_model or ("dynamics" if args.identified_dynamics else "static-121")
+                args.gravity_model = args.gravity_model or "dynamics"
                 if args.gravity_model != "dynamics":
                     gravity_fn = load_rs_static_gravity(model, args.gravity_model)
         if args.dry_run:

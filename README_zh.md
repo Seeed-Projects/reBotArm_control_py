@@ -129,11 +129,12 @@
 
 ### RS 辨识模型与重力补偿
 
-示例 11 和 12 默认使用本机 B601-RS 空夹爪的 121 姿态带偏置静态辨识参数。2026 年 12 月 15 日使用 [hopcan 原脚本](https://github.com/hopcan/Static-Parameter-Identification/tree/ca54cb27a7b0c9f457eae353d1c3b11a05abd41e) 对原 100 个姿态和 J3 漂移区域补采的 12 个姿态做双向平均，再加入 9 个双向采集完整的折叠姿态，通过 robust_wls 重新拟合。参数保存在 `urdf/RS/identified/`，运行时无需原始日志或 hopcan 仓库。更换机械臂、工具或负载后要重新评估补偿效果。
+示例 11 和 12 默认从 [ReBot_Arm_RS_121.urdf](urdf/RS/identified/ReBot_Arm_RS_121.urdf) 加载 B601-RS 空夹爪的 121 姿态重力参数、六轴偏置和惯量。默认文件缺失或校验失败时，程序在连接 CAN 前退出，不会自动切换到 NPZ。2026 年 12 月 15 日使用 [hopcan 原脚本](https://github.com/hopcan/Static-Parameter-Identification/tree/ca54cb27a7b0c9f457eae353d1c3b11a05abd41e) 对原 100 个姿态和 J3 漂移区域补采的 12 个姿态做双向平均，再加入 9 个双向采集完整的折叠姿态，通过 robust_wls 重新拟合。参数保存在 `urdf/RS/identified/`，运行时无需原始日志或 hopcan 仓库。更换机械臂、工具或负载后要重新评估补偿效果。
 
 | 启动参数 | 重力前馈 |
 |---|---|
-| `--gravity-model static-121`（默认） | `rs_static_121.npz`，112 个原姿态加 9 个折叠姿态，含偏置 |
+| 不指定模型（默认） | `ReBot_Arm_RS_121.urdf`，121 姿态带偏置版 |
+| `--gravity-model static-121` | `rs_static_121.npz`，112 个原姿态加 9 个折叠姿态，含偏置 |
 | `--gravity-model static` | `rs_static_112.npz`，112 姿态带偏置版 |
 | `--gravity-model static-no-offset` | `rs_static_112_no_offset.npz`，独立拟合的无偏置版本 |
 | `--urdf FILE.urdf` | 直接加载示例 13 导出的单文件扩展 URDF，包含重力、偏置及惯量 |
@@ -206,11 +207,11 @@ git -C ~/Dynamic-Parameter-Identification checkout --detach 07385b57ef650f918ce0
 仓库已提供[带六轴偏置的 121 姿态 URDF](urdf/RS/identified/ReBot_Arm_RS_121.urdf)，可用以下命令直接离线检查，无需重新采集或连接 CAN。如需在 `calibration/rs/` 重新导出一份，执行 `.venv/bin/python example/13_rs_gravity_identification.py --export-urdf`。
 
 ```bash
-.venv/bin/python example/11_rs_hand_guided_damping.py --urdf urdf/RS/identified/ReBot_Arm_RS_121.urdf --dry-run
-.venv/bin/python example/12_rs_cartesian_impedance.py --urdf urdf/RS/identified/ReBot_Arm_RS_121.urdf --dry-run
+.venv/bin/python example/11_rs_hand_guided_damping.py --dry-run
+.venv/bin/python example/12_rs_cartesian_impedance.py --dry-run
 ```
 
-加载本机静态辨识结果时，将路径换成 `calibration/rs_gravity.urdf`。加载融合结果时换成 `calibration/rs/ReBot_Arm_RS_identified.urdf`。实机运行前按前文要求准备支撑和回程空间，选一个案例去掉 `--dry-run`。
+加载本机静态辨识结果时，加 `--urdf calibration/rs_gravity.urdf`。加载融合结果时，加 `--urdf calibration/rs/ReBot_Arm_RS_identified.urdf`。实机运行前按前文要求准备支撑和回程空间，选一个案例去掉 `--dry-run`。
 
 只需复制一个 URDF 到装有 SDK 的设备。文件包含固定夹爪六轴动力学模型，无外部网格依赖。扩展节点 `<rebot_identification>` 保存独立的静态重力回归系数、偏置和校验值。静态版保留原模型惯量和转子惯量，融合版保存新辨识的动力学参数。只读标准 URDF 标签的软件无法还原独立重力项和偏置。案例 11、12 会拒绝缺失扩展或校验失败的文件。旧版融合 NPZ 仍可用 `--params calibration/rs` 或直接指定文件。
 
@@ -252,4 +253,4 @@ cd ~/reBotArm_control_py
 .venv/bin/python example/12_rs_cartesian_impedance.py --gravity-npz calibration/rs_gravity.npz --dry-run
 ```
 
-`--urdf`、`--params`、`--gravity-npz`、`--gravity-model` 和 `--identified-dynamics` 五选一。自定义参数在连接 CAN 前校验，加载失败会报错退出。终端显示路径，日志以参数类型和文件 SHA256 前 12 位标识。省略这些选项即恢复内置 121 版。使用 `--gravity-npz` 时只替换静态重力项，按文件使用偏置，不加静摩擦前馈，案例 12 等效质量阻尼继续使用原动力学模型。
+`--urdf`、`--params`、`--gravity-npz`、`--gravity-model` 和 `--identified-dynamics` 五选一。自定义参数在连接 CAN 前校验，加载失败会报错退出。终端显示路径，日志以参数类型和文件 SHA256 前 12 位标识。省略这些选项即恢复内置 121 姿态 URDF。使用 `--gravity-npz` 时只替换静态重力项，按文件使用偏置，不加静摩擦前馈，案例 12 等效质量阻尼继续使用原动力学模型。
