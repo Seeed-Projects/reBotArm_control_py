@@ -3,12 +3,12 @@
 from hashlib import sha256
 import json
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 
 import numpy as np
 
+from example.rs_urdf_export import publish
 from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, load_fused_rs_model
 from reBotArm_control_py.dynamics.static_rs import (
     STATIC_RS_FITS, load_custom_rs_gravity, read_rs_fit,
@@ -18,6 +18,7 @@ HOPCAN_DIR = Path.home() / "Dynamic-Parameter-Identification"
 REVISION = "07385b57ef650f918ce0e9456b5bb5972af559ad"
 # Pin the executable sources, robot configuration and exact excitation paths.
 FILES = {
+    "src/export_identified_urdf.py": "9a6d7b450edae2171221dd85f3e6853e6a8671951cceb4d915a4ec1f2c66d3fe",
     "src/collect_hardware_dynamic.py": "1ab69a2633b8669c11ae3f85765f24cba6a3f5a8a66dc10dc3c9132d864e82ed",
     "src/identify_dynamics.py": "66d80ca9b986543f85c5c1c14f05dd2e6bc3e8df329d8d54b4cd8a56b616a977",
     "src/rebotArm_handle.py": "351c675f4a5f7972215cb613effee0b05b2c90ed0d5f7c98b0667d583f95342a",
@@ -140,12 +141,4 @@ def fit_dynamic(args, model, gravity, records, folder, output, env):
                          ("offset", static["offset"]), ("has_offset", static["has_offset"])):
         if not np.array_equal(fused["static_" + field], value):
             raise ValueError("融合文件未保留选定的静力学重力参数")
-    raw = result.read_bytes()
-    if sha256(raw).hexdigest() != digest:
-        raise ValueError("融合参数在校验后发生变化")
-    with output.open("xb") as stream:
-        stream.write(raw)
-    print(f"已导出 RS 融合参数 {output} · fused-{digest[:12]}")
-    print("以下为离线检查命令，去掉 --dry-run 才会连接实机。")
-    for script in ("11_rs_hand_guided_damping.py", "12_rs_cartesian_impedance.py"):
-        print(shlex.join([sys.executable, str(Path(__file__).with_name(script)), "--params", str(output), "--dry-run"]))
+    publish(model, result, output, env, hopcan=args.hopcan_dir, expected_digest=digest)

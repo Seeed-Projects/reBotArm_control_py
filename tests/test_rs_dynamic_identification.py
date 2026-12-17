@@ -12,6 +12,7 @@ import pytest
 from example import rs_dynamic_identification as dyn
 from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, load_fused_rs_model
 from reBotArm_control_py.dynamics.static_rs import load_rs_static_gravity
+from reBotArm_control_py.dynamics.rs_urdf import load_rs_urdf
 
 cal = importlib.import_module("example.13_rs_gravity_identification")
 BUILTIN = cal.DEFAULT_RS_IDENTIFICATION.parent / "rs_static_121.npz"
@@ -144,8 +145,19 @@ def test_hopcan_offline_roundtrip_when_installed(tmp_path, model):
     dyn.fit_dynamic(args, model, BUILTIN, records, tmp_path, result, cal.ENV)
     fused, gravity, _ = load_fused_rs_model(model, result)
     expected = load_rs_static_gravity(model, "static-121")
+    native = cal.load_robot_model(cal.load_cfg("rebotarm_rs.yaml")["urdf_path"])
+    portable = tmp_path / "portable"
+    portable.mkdir()
+    urdf = result.with_suffix(".urdf").rename(portable / "arm.urdf")
+    restored, static, kind, _ = load_rs_urdf(native, urdf)
+    assert kind == "fused"
+    assert pin.buildModelFromUrdf(str(urdf)).nq == 6
+    data = restored.createData()
     for rows in cal.read_routes().values():
         for row in rows:
             q = np.array([float(row["q_" + name]) for name in cal.JOINTS])
             np.testing.assert_array_equal(gravity(q), expected(q))
-            assert np.linalg.eigvalsh(pin.crba(fused, fused.createData(), q)).min() > 0
+            np.testing.assert_array_equal(static(q), expected(q))
+            mass = pin.crba(fused, fused.createData(), q)
+            assert np.linalg.eigvalsh(mass).min() > 0
+            np.testing.assert_array_equal(pin.crba(restored, data, q), mass)

@@ -23,20 +23,30 @@ def load_fused_rs_model(model, path):
     if path.is_dir():
         path = path / FUSED_NAME
     fit, digest = read_rs_fit(path)
+    model, gravity = bind_fused_rs_model(model, fit)
+    return model, gravity, digest
+
+
+def embedded_gravity(fit):
+    """Validate the gravity component shared by Hopcan and extended URDF files."""
+    idx = _numeric(fit, "static_idx_g", 10, "iu")
+    if not np.array_equal(np.sort(idx), [5, 6, 9, 10, 13, 14, 17, 18, 21, 22]):
+        raise ValueError("融合参数中的 RS 重力回归列不匹配")
+    offset = _numeric(fit, "static_offset", 6)
+    flag = fit["static_has_offset"].tolist()
+    if not isinstance(flag, bool) or (not flag and np.any(offset)):
+        raise ValueError("融合参数中的静态偏置标志不一致")
+    return dict(joint_names=np.array([f"joint{i}" for i in range(1, 7)]),
+                idx_g=idx, pi_hat=_numeric(fit, "static_pi_g", 10), offset=offset)
+
+
+def bind_fused_rs_model(model, fit):
     try:
         if (fit["model"].tolist() != "rs" or fit["mode"].tolist() != "real"
                 or fit["two_stage"].tolist() is not True
                 or fit["dynamic_only_regressor"].tolist() is not True):
             raise ValueError("需要 Hopcan RS 实机两阶段动力学参数")
-        idx = _numeric(fit, "static_idx_g", 10, "iu")
-        if not np.array_equal(np.sort(idx), [5, 6, 9, 10, 13, 14, 17, 18, 21, 22]):
-            raise ValueError("融合参数中的 RS 重力回归列不匹配")
-        offset = _numeric(fit, "static_offset", 6)
-        flag = fit["static_has_offset"].tolist()
-        if not isinstance(flag, bool) or (not flag and np.any(offset)):
-            raise ValueError("融合参数中的静态偏置标志不一致")
-        static = dict(joint_names=np.array([f"joint{i}" for i in range(1, 7)]),
-                      idx_g=idx, pi_hat=_numeric(fit, "static_pi_g", 10), offset=offset)
+        static = embedded_gravity(fit)
         pi = _numeric(fit, "pi_phys", 60)
         cols = _numeric(fit, "base_cols", 36, "iu")
         beta = _numeric(fit, "beta_inertial", 36)
@@ -71,4 +81,4 @@ def load_fused_rs_model(model, path):
         y -= pin.computeJointTorqueRegressor(model, data, q, zero, zero)
         if not np.allclose(y @ pi, y[:, cols] @ beta, rtol=1e-7, atol=1e-9):
             raise ValueError("动力学基参数与物理惯量或 RS 关节模型不匹配")
-    return model, bind_rs_gravity(model, static), digest
+    return model, bind_rs_gravity(model, static)

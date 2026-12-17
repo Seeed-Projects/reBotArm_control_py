@@ -28,6 +28,7 @@ from reBotArm_control_py.controllers.cartesian_damping import (
     effective_mass_damping, impedance_torque_from_error,
 )
 from reBotArm_control_py.dynamics import compute_generalized_gravity
+from reBotArm_control_py.dynamics.rs_urdf import load_rs_urdf
 from reBotArm_control_py.dynamics.hopcan_rs import load_fused_rs_model
 from reBotArm_control_py.dynamics.identified_rs import DEFAULT_RS_IDENTIFICATION, load_identified_rs_model
 from reBotArm_control_py.dynamics.static_rs import STATIC_RS_FITS, load_custom_rs_gravity, load_rs_static_gravity
@@ -967,6 +968,8 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
     parser.add_argument("--damping-ratio", type=float, help="等效质量模式的目标阻尼比")
     parser.add_argument("--joint-impedance", action=argparse.BooleanOptionalAction, default=False, help="开启末端阻抗并叠加 joint1 至 joint6 各自的弹簧和阻尼")
     gravity = parser.add_mutually_exclusive_group()
+    gravity.add_argument("--urdf", type=Path, metavar="FILE",
+                         help="直接加载案例 13 导出的 RS 扩展 URDF（含静态重力、偏置和惯量）")
     gravity.add_argument("--params", type=Path, metavar="NPZ_OR_DIR",
                          help="使用案例 13 的 RS 两阶段融合 NPZ 或其目录，静态重力 + 动态惯量")
     gravity.add_argument("--gravity-npz", type=Path, metavar="FILE",
@@ -1025,19 +1028,24 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
     export = args.identified_dynamics or DEFAULT_RS_IDENTIFICATION
     gravity_fn = None
     try:
-        model = load_identified_rs_model(model, export)
-        if args.params is not None:
-            export = args.params.expanduser().resolve()
-            model, gravity_fn, digest = load_fused_rs_model(model, export)
-            args.gravity_model = f"fused-{digest[:12]}"
-        elif args.gravity_npz is not None:
-            args.gravity_npz = args.gravity_npz.expanduser().resolve()
-            gravity_fn, digest = load_custom_rs_gravity(model, args.gravity_npz)
-            args.gravity_model = f"custom-{digest[:12]}"
+        if args.urdf is not None:
+            export = args.urdf.expanduser().resolve()
+            model, gravity_fn, kind, digest = load_rs_urdf(model, export)
+            args.gravity_model = f"urdf-{kind}-{digest[:12]}"
         else:
-            args.gravity_model = args.gravity_model or ("dynamics" if args.identified_dynamics else "static-121")
-            if args.gravity_model != "dynamics":
-                gravity_fn = load_rs_static_gravity(model, args.gravity_model)
+            model = load_identified_rs_model(model, export)
+            if args.params is not None:
+                export = args.params.expanduser().resolve()
+                model, gravity_fn, digest = load_fused_rs_model(model, export)
+                args.gravity_model = f"fused-{digest[:12]}"
+            elif args.gravity_npz is not None:
+                args.gravity_npz = args.gravity_npz.expanduser().resolve()
+                gravity_fn, digest = load_custom_rs_gravity(model, args.gravity_npz)
+                args.gravity_model = f"custom-{digest[:12]}"
+            else:
+                args.gravity_model = args.gravity_model or ("dynamics" if args.identified_dynamics else "static-121")
+                if args.gravity_model != "dynamics":
+                    gravity_fn = load_rs_static_gravity(model, args.gravity_model)
         if args.dry_run:
             zero_tau = checked_feedforward(model, model.createData(), np.zeros(6), np.zeros(6),
                                            gravity_fn=gravity_fn)
@@ -1046,6 +1054,8 @@ def main(*, description=__doc__, default_impedance_limit=DEFAULT_IMPEDANCE_TORQU
     print(f"RS 动力学模型 · {export}")
     if gravity_fn is None:
         print("重力前馈 · dynamics · 动力学模型重力项")
+    elif args.urdf is not None:
+        print(f"重力前馈 · {args.gravity_model} · 使用扩展 URDF 内嵌重力及偏置配置 · 摩擦前馈关闭")
     elif args.params is not None:
         print(f"重力前馈 · {args.gravity_model} · Hopcan 内嵌静态重力 · 动态惯量用于等效质量阻尼 · 摩擦前馈关闭")
     elif args.gravity_npz is not None:

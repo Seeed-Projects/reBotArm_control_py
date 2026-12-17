@@ -24,9 +24,15 @@ def load_identified_rs_model(control_model, export=DEFAULT_RS_IDENTIFICATION):
     if [j["name"] for j in params] != names:
         raise ValueError("辨识参数的六轴名称或顺序不匹配")
     rotor = np.array([j["armature_kg_m2"] for j in params], dtype=float)
+    source = pin.buildModelFromUrdf(str(export.parent / cfg["calibrated_urdf"]))
+    return bind_identified_rs_model(control_model, source, rotor)
+
+
+def bind_identified_rs_model(control_model, source, rotor):
+    """Validate an in-memory calibration while retaining SDK frames and limits."""
+    names = [f"joint{i}" for i in range(1, 7)]
     if rotor.shape != (6,) or not np.all(np.isfinite(rotor) & (rotor >= 0)):
         raise ValueError("辨识转子惯量无效")
-    source = pin.buildModelFromUrdf(str(export.parent / cfg["calibrated_urdf"]))
     fingers = ["gripper_joint1", "gripper_joint2"]
     if (source.nq != 6 or source.nv != 6 or list(source.names)[1:] != names
             or list(control_model.names)[1:] != names + fingers):

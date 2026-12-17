@@ -41,6 +41,7 @@ def test_targets_and_hopcan_fit(tmp_path, model):
     inputs = np.array([pair(targets[k], gravity) for k in sorted(targets)])
     output = tmp_path / "own.npz"
     cal.fit(inputs, tmp_path, output, model)
+    assert output.with_suffix(".urdf").is_file()
     custom, _ = load_custom_rs_gravity(model, output)
     for q in inputs[:, 0, 1:7]:
         np.testing.assert_allclose(custom(q), gravity(q), atol=1e-7)

@@ -22,9 +22,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from example import rs_dynamic_identification as dynamic
+from example.rs_urdf_export import publish, urdf_path
 from reBotArm_control_py.actuator import load_cfg
 from reBotArm_control_py.dynamics.identified_rs import DEFAULT_RS_IDENTIFICATION, load_identified_rs_model
-from reBotArm_control_py.dynamics.static_rs import load_custom_rs_gravity, load_rs_static_gravity
+from reBotArm_control_py.dynamics.static_rs import STATIC_RS_FITS, load_custom_rs_gravity, load_rs_static_gravity, read_rs_fit
 from reBotArm_control_py.kinematics import load_robot_model
 
 UPSTREAM = ROOT / "third_party/hopcan_static"
@@ -289,15 +290,7 @@ def fit(pairs, work, output, model):
             overall = np.sqrt(np.mean(rms ** 2))
             writer.writerow([name, overall, *rms])
             print(f"{name} · 总体 {overall:.5f} · J1–J6 {rms.round(5)}")
-    raw = result.read_bytes()
-    if sha256(raw).hexdigest() != digest:
-        raise ValueError("拟合结果在校验后发生变化")
-    with output.open("xb") as stream:
-        stream.write(raw)
-    print(f"已导出 {output} · custom-{digest[:12]}")
-    print("仅使用静态重力的离线检查命令")
-    for script in ("11_rs_hand_guided_damping.py", "12_rs_cartesian_impedance.py"):
-        print(shlex.join([sys.executable, str(ROOT / "example" / script), "--gravity-npz", str(output), "--dry-run"]))
+    publish(model, result, output, ENV, expected_digest=digest)
 
 
 def parse_args():
@@ -306,6 +299,9 @@ def parse_args():
     mode.add_argument("--collect", "--static", action="store_true", help="静态采集，自动循环补采至 121 组")
     mode.add_argument("--all", action="store_true", help="先做静力学，再用本轮结果做动力学辨识")
     mode.add_argument("--dynamic", action="store_true", help="动态激励训练及验证，默认锁定内置 121 姿态重力")
+    mode.add_argument("--export-urdf", nargs="?", type=Path, metavar="NPZ",
+                      const=DEFAULT_RS_IDENTIFICATION.parent / "rs_static_121.npz",
+                      help="已有静态或融合 NPZ 离线转成扩展 URDF，省略 NPZ 使用内置 121 版")
     mode.add_argument("--fit", type=Path, metavar="CSV", help="只拟合已有的 Hopcan RS 双向数据，不连接 CAN")
     mode.add_argument("--fit-dynamic", nargs=2, type=Path, metavar=("TRAIN", "VAL"),
                       help="离线融合已有 Hopcan RS 训练和验证记录 NPZ，不连接 CAN")
@@ -315,15 +311,15 @@ def parse_args():
     parser.add_argument("--hopcan-dir", type=Path, default=dynamic.HOPCAN_DIR, help="Hopcan 动力学原仓库")
     parser.add_argument("--speed", type=float, default=.5, help="动态轨迹倍速，默认 0.5，最大 1")
     parser.add_argument("--channel", default="can0")
-    parser.add_argument("--output", type=Path, help="另存为新 NPZ，--all 时指定最终融合文件")
+    parser.add_argument("--output", type=Path, help="指定 .urdf 只导出单文件，指定 .npz 或默认时同时保留 NPZ")
     args = parser.parse_args()
-    if args.resume and (args.dynamic or args.fit or args.fit_dynamic):
+    if args.resume and (args.dynamic or args.fit or args.fit_dynamic or args.export_urdf):
         parser.error("--resume 仅用于静态采集或 --all")
     if args.static_params and not (args.dynamic or args.fit_dynamic):
         parser.error("--static-params 仅用于 --dynamic 或 --fit-dynamic")
     if not 0 < args.speed <= 1:
         parser.error("--speed 必须在 (0, 1] 内")
-    if args.dry_run and (args.fit or args.fit_dynamic):
+    if args.dry_run and (args.fit or args.fit_dynamic or args.export_urdf):
         parser.error("离线拟合与轨迹预览请选择一种")
     args.hopcan_dir = args.hopcan_dir.expanduser().resolve()
     return args
@@ -337,6 +333,23 @@ def main():
     try:
         routes = read_routes()
         model = load_identified_rs_model(load_robot_model(load_cfg("rebotarm_rs.yaml")["urdf_path"]))
+        if args.export_urdf:
+            source = args.export_urdf.expanduser().resolve()
+            fit_data, digest = read_rs_fit(source)
+            builtin = source == (DEFAULT_RS_IDENTIFICATION.parent / "rs_static_121.npz").resolve()
+            if builtin and digest != STATIC_RS_FITS["static-121"][1]:
+                raise ValueError("内置 121 静力学文件校验失败")
+            name = "ReBot_Arm_RS_121.urdf" if builtin else urdf_path(source).name
+            output = (args.output or ROOT / "calibration" / "rs" / name).expanduser().resolve()
+            if output.suffix != ".urdf" or output.exists() or ROOT / "urdf" in output.parents:
+                raise ValueError("请用 --output 指定 urdf 目录外的新 .urdf 路径")
+            hopcan = None
+            if "two_stage" in fit_data:
+                dynamic.verify_sources(args.hopcan_dir)
+                hopcan = args.hopcan_dir
+            output.parent.mkdir(parents=True, exist_ok=True)
+            publish(model, source, output, ENV, hopcan=hopcan, expected_digest=digest)
+            return 0
         default = "rs/" + dynamic.FUSED_NAME if use_dynamic else "rs_gravity.npz"
         output = (args.output or ROOT / "calibration" / default).expanduser().resolve()
         source = (args.static_params or DEFAULT_RS_IDENTIFICATION.parent / "rs_static_121.npz").expanduser().resolve()
@@ -352,10 +365,11 @@ def main():
                 load_custom_rs_gravity(model, source)
             dynamic.preview(args, model, ENV)
         if preview:
-            print(f"离线预览 · 不连接 CAN · 计划输出 {output}")
+            print(f"离线预览 · 不连接 CAN · 计划输出 {urdf_path(output)}")
             return 0
-        if output.suffix.lower() != ".npz" or output.exists() or ROOT / "urdf" in output.parents:
-            raise ValueError("请用 --output 指定 urdf 目录外的新 .npz 文件，不覆盖现有参数")
+        if (output.suffix not in (".npz", ".urdf") or output.exists() or urdf_path(output).exists()
+                or ROOT / "urdf" in output.parents):
+            raise ValueError("请用 --output 指定 urdf 目录外的新 .urdf 或 .npz 文件，不覆盖已有导出")
         output.parent.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         if args.resume:

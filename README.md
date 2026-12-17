@@ -23,7 +23,16 @@ The current RS URDF uses measured masses and centers of mass. The model totals 6
 
 Examples 11 and 12 default to the bundled 121-pose gravity fit. [Example 13](example/13_rs_gravity_identification.py) uses the [original Hopcan scripts](third_party/hopcan_static/README.md) and the same 121 target poses to fit an individual B601-RS with its stock empty gripper. Preview the plan offline with `.venv/bin/python example/13_rs_gravity_identification.py --dry-run`. Review the [collection instructions](README_zh.md#示例-13--rs-静力学与动力学两阶段辨识) before any hardware run. Enter `START` once to repeat batches with missing targets until all 121 pairs are collected. Three consecutive rounds without a new valid pair pause collection. Use `--resume` with the session directory to continue. The collector enables all seven motors and automatically restarts after each return to zero or cooldown. Keep the workspace clear and the emergency stop attended throughout. The upstream script bypasses SDK temperature monitoring.
 
-Pass `--gravity-npz calibration/rs_gravity.npz` to either example 11 or 12 to select a local fit for that run. Add `--dry-run` to check the file offline. Omitting the option restores the bundled default.
+Example 13 automatically exports a single extended URDF after fitting. Use `calibration/rs_gravity.urdf` for a new static fit or `calibration/rs/ReBot_Arm_RS_identified.urdf` for a two-stage fit. By default, both workflows keep the NPZ as well. Use `--output calibration/my_rs.urdf` to publish only the URDF. Existing exports are never overwritten.
+
+The bundled [121-pose URDF](urdf/RS/identified/ReBot_Arm_RS_121.urdf) is ready to use. Check both examples offline with the commands below. To regenerate a copy in `calibration/rs/`, run `.venv/bin/python example/13_rs_gravity_identification.py --export-urdf`. To convert an existing fit, pass its NPZ path after `--export-urdf`. Converting a two-stage fit requires the Hopcan checkout described below.
+
+```bash
+.venv/bin/python example/11_rs_hand_guided_damping.py --urdf urdf/RS/identified/ReBot_Arm_RS_121.urdf --dry-run
+.venv/bin/python example/12_rs_cartesian_impedance.py --urdf urdf/RS/identified/ReBot_Arm_RS_121.urdf --dry-run
+```
+
+Copy just the URDF to another SDK installation. The six-axis fixed-gripper model needs no external meshes. The `<rebot_identification>` extension preserves the independent gravity fit, six joint offsets and inertia data. Standard URDF readers ignore the extension and cannot reproduce the full gravity compensation. Examples 11 and 12 check the model and checksum before connecting to CAN. Omitting `--urdf` restores the default. Existing static NPZ files still work with `--gravity-npz`.
 
 ### Optional two-stage identification
 
@@ -38,4 +47,4 @@ git -C ~/Dynamic-Parameter-Identification checkout --detach 07385b57ef650f918ce0
 
 Use `--dynamic` to keep the bundled 121-pose gravity fit, add `--static-params FILE` to reuse a personal fit, or use `--all` to measure both on the same arm. `--static` retains the original static-only workflow. Review the full workspace and return path before hardware use. The dynamic stage requires a separate `DYNAMIC` confirmation and automatically re-enables between training and validation. Maintain independent support, a clear workspace and emergency-stop supervision throughout.
 
-Pass `--params calibration/rs` or the path to the exported `rs_real_identified_params.npz` to examples 11 and 12. Both use the embedded static gravity fit. Example 12 also uses the fitted inertia for mass-based damping. Friction feedforward stays off. Neither the external checkout nor SciPy is required to load the result.
+Use `--urdf calibration/rs/ReBot_Arm_RS_identified.urdf` in examples 11 and 12. The original `--params calibration/rs` option still loads the fused NPZ. Both use the embedded static gravity fit. Example 12 also uses the fitted inertia for mass-based damping. Friction feedforward stays off. Neither the external checkout nor SciPy is required to load the result.
