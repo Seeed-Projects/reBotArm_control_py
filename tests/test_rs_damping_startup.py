@@ -109,8 +109,18 @@ class ExampleStartupTests(TestCase):
             ab.run(self.args, cfg, model, model.getFrameId("gripper_end"), joints, self.csv, gravity_fn=gravity)
         np.testing.assert_allclose([m.send_mit.call_args.args[-1] for m in self.motors], gravity(self.initial))
 
+    def stream_temperature(self, joint):
+        read = self.motors[joint].get_state_snapshot
+
+        def next_frame():
+            read.return_value.feedback_sequence += 1
+            return read.return_value
+
+        read.side_effect = next_frame
+        return read.return_value.state
+
     def test_temperature_warning_keeps_hand_guidance_active(self):
-        state = self.motors[2].get_state_snapshot.return_value.state
+        state = self.stream_temperature(2)
         state.t_mos = self.run_args[1]["temperatures"].alarm_c
         with self.assertLogs("reBotArm_control_py.actuator.temperature", level="WARNING") as messages, \
                 patch.object(ab, "read_drag_command", side_effect=[None, "q"]), \
@@ -133,6 +143,7 @@ class ExampleStartupTests(TestCase):
 
     def test_thermal_return_owns_motors_until_settled(self):
         takeover = Event()
+        state = self.stream_temperature(1)
         def thermal_mode(*_):
             takeover.set()
             return 0
@@ -140,7 +151,7 @@ class ExampleStartupTests(TestCase):
         self.motors[0].robstride_get_param_i8.side_effect = thermal_mode
 
         def overheat():
-            self.motors[1].get_state_snapshot.return_value.state.t_mos = 125.
+            state.t_mos = 125.
             self.assertTrue(takeover.wait(2.))
             return "q"
 
@@ -158,7 +169,7 @@ class ExampleStartupTests(TestCase):
         self.args.stiffness = ab.DEFAULT_STIFFNESS
         takeover = Event()
         motor = self.motors[0]
-        state = motor.get_state_snapshot.return_value.state
+        state = self.stream_temperature(0)
 
         def thermal_mode(*_):
             takeover.set()

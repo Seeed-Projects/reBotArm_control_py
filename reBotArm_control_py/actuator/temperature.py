@@ -23,8 +23,17 @@ class TemperatureLimits:
             raise ValueError("Expected finite temperatures: 0 < alarm_c < return_zero_c < disconnect_c")
 
 
+@dataclass
+class _HeatStreak:
+    sequence: int = -1
+    alarm: int = 0
+    return_zero: int = 0
+
+
 class TemperatureProtection:
     POLL_S = .5
+    RS_CONFIRM_FRAMES = 3
+    RS_CONFIRM_PERIOD_S = .02
     HOME_PERIOD_S = .02
     HOME_SPEED = math.radians(30)
     HOME_TOLERANCE = math.radians(2)
@@ -44,6 +53,7 @@ class TemperatureProtection:
         self.reason = None
         self.armed = set()
         self.warned = set()
+        self._streaks: dict[str, _HeatStreak] = {}
         self.returning = {}
         self.disable_pending = set()
         self.reporting = []
@@ -54,6 +64,7 @@ class TemperatureProtection:
             self.reason = None
             self.armed.clear()
             self.warned.clear()
+            self._streaks.clear()
             self.disable_pending.clear()
             for name, joint in self.joints.items():
                 if joint.vendor == "robstride":
@@ -99,7 +110,7 @@ class TemperatureProtection:
             yield
 
     def _states(self, request_dm):
-        states = {}
+        samples = {}
         max_age = self.HOME_MAX_AGE_S if self.returning else self.POLL_S * 2
         for name, joint in self.joints.items():
             motor = self.motors[name]
@@ -107,8 +118,8 @@ class TemperatureProtection:
                 motor.request_feedback()
             sample = motor.get_state_snapshot()
             if sample is not None and 0 <= sample.feedback_age_s <= max_age:
-                states[name] = sample.state
-        return states
+                samples[name] = sample
+        return samples
 
     def _temperature(self, name, state):
         values = [state.t_mos]
@@ -124,20 +135,24 @@ class TemperatureProtection:
         if not names:
             return
         try:
-            states = self._states(True)
+            samples = self._states(True)
             deadline = time.monotonic() + .2
-            while not names.issubset(states) and time.monotonic() < deadline:
+            while not names.issubset(samples) and time.monotonic() < deadline:
                 time.sleep(.005)
-                states = self._states(False)
-            self._check(states)
+                samples = self._states(False)
+            self._check(samples)
         except Exception as error:
             self._trip(f"温度保护失能: {error}")
             self._disable()
             raise
         if self.reason:
             raise RuntimeError(self.reason)
-        if not names.issubset(states):
-            raise RuntimeError(f"无法使能，缺少温度反馈: {sorted(names - states.keys())}")
+        if not names.issubset(samples):
+            raise RuntimeError(f"无法使能，缺少温度反馈: {sorted(names - samples.keys())}")
+        # Do not enable additional drives while a thermal return is pending.
+        for name, streak in self._streaks.items():
+            if streak.return_zero:
+                raise RuntimeError(f"无法使能，{name} 高温回零阈值待确认")
         # Bulk enable can fail partway, so include all attempted motors.
         self.armed.update(names)
 
@@ -202,7 +217,39 @@ class TemperatureProtection:
         self.started = time.monotonic()
         self.home_done.clear()
 
-    def _check(self, states):
+    @property
+    def _confirming(self):
+        return any(
+            0 < streak.return_zero < self.RS_CONFIRM_FRAMES
+            or (name not in self.warned and streak.alarm < self.RS_CONFIRM_FRAMES)
+            for name, streak in self._streaks.items()
+        )
+
+    def _confirmed(self, name, sample, temp) -> tuple[bool, bool]:
+        """Check alarm and return thresholds independently for each drive."""
+        alarm = temp >= self.limits.alarm_c
+        return_zero = temp >= self.limits.return_zero_c
+        if self.joints[name].vendor != "robstride":
+            return alarm, return_zero
+        if not alarm:
+            self._streaks.pop(name, None)
+            return False, False
+
+        # The SDK caches the latest frame. Reading it again is not confirmation.
+        sequence = sample.feedback_sequence
+        streak = self._streaks.get(name)
+        if streak is None or sequence < streak.sequence:
+            streak = self._streaks[name] = _HeatStreak()
+        if sequence != streak.sequence:
+            streak.sequence = sequence
+            streak.alarm += 1
+            streak.return_zero = streak.return_zero + 1 if return_zero else 0
+        return streak.alarm >= self.RS_CONFIRM_FRAMES, streak.return_zero >= self.RS_CONFIRM_FRAMES
+
+    def _check(self, samples):
+        for name in self._streaks.keys() - samples.keys():
+            del self._streaks[name]
+        states = {name: sample.state for name, sample in samples.items()}
         for name, state in states.items():
             if self.joints[name].vendor == "robstride":
                 overheat = bool(state.arbitration_id & (1 << 18))
@@ -213,36 +260,38 @@ class TemperatureProtection:
                 self._disable()
                 return
         temperatures = {n: self._temperature(n, s) for n, s in states.items()}
-        hot = max(temperatures, key=temperatures.get) if temperatures else None
-        if hot is not None:
-            temp = temperatures[hot]
-            reason = f"{hot} {temp:.1f}°C"
-            if temp >= self.limits.disconnect_c:
-                self._trip(f"{reason}，温度保护紧急失能")
-                self._disable()
-                return
-            if temp >= self.limits.return_zero_c and not self.reason:
-                self._trip(f"{reason}，温度保护回零")
-                self._begin_return(states)
-                return
+        hot = max(temperatures, key=temperatures.get, default=None)
+        if hot is not None and temperatures[hot] >= self.limits.disconnect_c:
+            self._trip(f"{hot} {temperatures[hot]:.1f}°C，温度保护紧急失能")
+            self._disable()
+            return
+        missing = self.armed - states.keys()
+        if missing:
+            raise RuntimeError(f"已使能电机缺少新鲜温度反馈: {sorted(missing)}")
+        confirmed = {n: self._confirmed(n, samples[n], t) for n, t in temperatures.items()}
+        returning = [n for n, (_, ready) in confirmed.items() if ready]
+        if returning and not self.reason:
+            hot = max(returning, key=temperatures.get)
+            reason = f"{hot} {temperatures[hot]:.1f}°C"
+            self._trip(f"{reason}，温度保护回零")
+            self._begin_return(states)
+            return
         for name, temp in temperatures.items():
-            if temp >= self.limits.alarm_c and name not in self.warned:
+            alarm, _ = confirmed[name]
+            if alarm and name not in self.warned:
                 log.warning("%s %.1f°C，电机温度报警", name, temp)
                 self.warned.add(name)
             elif temp < self.limits.alarm_c - 2:
                 self.warned.discard(name)
-        missing = self.armed - states.keys()
-        if missing:
-            raise RuntimeError(f"已使能电机缺少新鲜温度反馈: {sorted(missing)}")
 
-    def _home_step(self, states):
+    def _home_step(self, samples):
         now = time.monotonic()
         elapsed = now - self.started
         u = min(1., elapsed / self.duration)
         remaining = 1 - u * u * (3 - 2 * u)
         settled = True
         for name, (start, mode) in self.returning.items():
-            joint, state, motor = self.joints[name], states[name], self.motors[name]
+            joint, state, motor = self.joints[name], samples[name].state, self.motors[name]
             rs = joint.vendor == "robstride"
             if state.status_code != (2 if rs else 1) or (rs and (state.arbitration_id >> 16) & 0x3f):
                 raise RuntimeError(f"{name} 回零时电机退出运行或报告故障")
@@ -287,14 +336,19 @@ class TemperatureProtection:
                         self._disable()
                     else:
                         was_returning = bool(self.returning)
-                        states = self._states(True)
-                        self._check(states)
+                        samples = self._states(True)
+                        self._check(samples)
                         # Mode readbacks at takeover can take time. Recheck all
                         # sensors on the next tick before the first motion frame.
                         if was_returning and self.returning:
-                            self._home_step(states)
+                            self._home_step(samples)
                 except Exception as error:
                     self._trip(f"温度保护失能: {error}")
                     self._disable()
-                period = self.HOME_PERIOD_S if self.returning else self.POLL_S
+                if self.returning:
+                    period = self.HOME_PERIOD_S
+                elif not self.reason and self._confirming:
+                    period = self.RS_CONFIRM_PERIOD_S
+                else:
+                    period = self.POLL_S
             self.stop.wait(period)

@@ -17,7 +17,13 @@ def rig(request):
     for j in arm._all_joints:
         state = SimpleNamespace(pos=.08, t_mos=30., t_rotor=30., status_code=0, arbitration_id=0)
         motor = Mock()
-        motor.get_state_snapshot.return_value = SimpleNamespace(state=state, feedback_age_s=.001)
+        motor.get_state_snapshot.return_value = SimpleNamespace(state=state, feedback_age_s=.001, feedback_sequence=0)
+
+        def next_frame(sample=motor.get_state_snapshot.return_value):
+            sample.feedback_sequence += 1
+            return sample
+
+        motor.get_state_snapshot.side_effect = next_frame
         motor.robstride_get_param_i8.return_value = 0
         motor.get_register_u32.return_value = 1
         motor.robstride_get_param_f32_host_id.side_effect = lambda *args, st=state: st.pos
@@ -56,7 +62,12 @@ def test_alarms_return_and_latch(rig, caplog):
         assert not caplog.records
         setattr(state, sensor, 110.)
         protection._check(protection._states(False))
+        if vendor == "dm":
+            assert len(caplog.records) == 1
         protection._check(protection._states(False))
+        if vendor == "rs":
+            assert not caplog.records
+            protection._check(protection._states(False))
         assert len(caplog.records) == 1
         arm.gripper.send_vel([0.])
         setattr(state, sensor, 125.)
@@ -76,6 +87,79 @@ def test_alarms_return_and_latch(rig, caplog):
     setattr(state, sensor, 30.)
     with pytest.raises(RuntimeError):
         arm.enable_joint("joint1")
+
+
+@pytest.mark.parametrize("rig", ["rs"], indirect=True)
+def test_rs_spikes_duplicates_and_independent_thresholds(rig, caplog):
+    arm, protection, motors, _ = rig
+    arm.enable_joint("joint1")
+    with protection.lock:
+        snap = motors[0].get_state_snapshot.return_value
+        motors[0].get_state_snapshot.side_effect = None
+
+        def check(temp, other=30., *, fresh=True):
+            snap.feedback_sequence += int(fresh)
+            snap.state.t_mos = temp
+            motors[1].get_state_snapshot.return_value.state.t_mos = other
+            protection._check(protection._states(False))
+
+        check(80.)
+        check(115.)
+        check(115., fresh=False)
+        check(115., fresh=False)
+        check(80., 125.)
+        check(126., 125.)
+        check(126.)
+        check(80.)
+        assert not caplog.records and not protection.reason
+        assert not protection._confirming
+        check(125.)
+        check(124.)
+        check(125.)
+        assert len(caplog.records) == 1 and not protection.reason
+        assert protection._confirming
+        check(125., fresh=False)
+        check(125.)
+        assert not protection.reason
+        check(125., 135.)  # A hotter first sample on J2 must not mask J1.
+        assert "joint1 125.0°C" in protection.reason
+        assert protection.returning
+        protection.abort_return()
+
+
+@pytest.mark.parametrize("rig", ["rs"], indirect=True)
+def test_rs_pending_return_blocks_enable_and_missing_frame_resets(rig):
+    arm, protection, motors, _ = rig
+    with protection.lock:
+        snap = motors[0].get_state_snapshot.return_value
+        snap.state.t_mos = 125.
+        with pytest.raises(RuntimeError, match="待确认"):
+            arm.enable_joint("joint1")
+        motors[0].enable.assert_not_called()
+        protection._check(protection._states(False))
+        snap.feedback_age_s = 2.
+        protection._check(protection._states(False))
+        snap.feedback_age_s = .001
+        protection._check(protection._states(False))
+        assert not protection.reason
+        snap.state.t_mos = 80.
+        arm.enable_joint("joint1")
+        motors[0].enable.assert_called_once()
+
+
+@pytest.mark.parametrize("rig", ["rs"], indirect=True)
+def test_rs_pending_alarm_resets_on_reconnect(rig, caplog):
+    _, protection, motors, _ = rig
+    protection.close()
+    motors[0].get_state_snapshot.return_value.state.t_mos = 115.
+    protection._check(protection._states(False))
+    protection._check(protection._states(False))
+    assert protection._confirming
+    with protection.lock:
+        protection.start()
+        protection._check(protection._states(False))
+        assert not caplog.records
+        motors[0].get_state_snapshot.return_value.state.t_mos = 30.
 
 
 def test_emergency_preempts_homing_even_with_failed_disable(rig):
