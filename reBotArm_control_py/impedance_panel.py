@@ -1,4 +1,4 @@
-"""Local RS tuning window. Only the controller process communicates with the arm."""
+"""Local arm tuning window. Only the controller process communicates with the arm."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -99,7 +99,7 @@ class Panel:
 
 
 @contextmanager
-def open_panel(initial, ceiling, mode, joint_enabled, *, joint_toggle=True):
+def open_panel(initial, ceiling, mode, joint_enabled, *, joint_toggle=True, hardware="RS"):
     parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
     with parent, child:
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(child.fileno())],
@@ -108,7 +108,7 @@ def open_panel(initial, ceiling, mode, joint_enabled, *, joint_toggle=True):
         panel = Panel(parent)
         try:
             parent.settimeout(10.)
-            panel.send(dict(initial=initial.fields(), ceiling=ceiling.tolist(), mode=mode,
+            panel.send(dict(hardware=hardware, initial=initial.fields(), ceiling=ceiling.tolist(), mode=mode,
                             damping_only=initial.stiffness is None, joints=joint_enabled,
                             joint_toggle=joint_toggle and initial.stiffness is not None))
             try:
@@ -254,7 +254,11 @@ def window(channel):
             button.state(["disabled"])
         show_notice(PanelText("Waiting for controller confirmation", "等待控制器确认"))
 
-    buttons["switch"] = ttk.Button(actions, command=lambda: submit("off" if active else "on"))
+    def switch():
+        cancelling = latest and latest.get("resume_damping")
+        submit("off" if active or cancelling else "on")
+
+    buttons["switch"] = ttk.Button(actions, command=switch)
     buttons["apply"] = caption(ttk.Button(actions, command=lambda: submit("apply")), "Apply", "应用参数")
     if not damping_only:
         buttons["release"] = caption(ttk.Button(actions, command=lambda: submit("release")), "Mark release", "标记松手")
@@ -275,6 +279,8 @@ def window(channel):
         s = latest
         buttons["switch"].configure(text=tr(("Disable " if active else "Enable ") + control.en.lower(),
                                             ("关闭" if active else "开启") + control.zh))
+        if s and s.get("resume_damping"):
+            buttons["switch"].configure(text=tr("Cancel resume", "取消自动恢复"))
         if config["joint_toggle"]:
             joints = s["joints"] if s and "joints" in s else config["joints"]
             buttons["toggle_joints"].configure(text=tr("Disable joint springs", "关闭六轴关节弹簧") if joints
@@ -293,6 +299,12 @@ def window(channel):
             damping = tr("fixed", "固定") if s["mode"] == "fixed" else tr("mass-based", "等效质量")
             status.set(tr(f"{control.en} ON\nGravity compensation + {damping} damping",
                           f"{control.zh} ON\n重力补偿 + {damping}阻尼"))
+        elif s.get("resume_damping"):
+            status.set(tr("Boundary damping\nDamping resumes on return within limits",
+                          "越界支撑与边界阻尼\n回到范围后立即恢复末端阻尼"))
+        elif s["state"] == "OFF" and not s.get("base_damping", True):
+            status.set(tr(f"{control.en} OFF\nGravity compensation only",
+                          f"{control.zh} OFF\n仅重力补偿"))
         elif s["state"] == "OFF":
             status.set(tr(f"{control.en} OFF\nGravity compensation + J3/J4 damping",
                           f"{control.zh} OFF\n重力补偿 + J3/J4 基础阻尼"))
@@ -321,7 +333,8 @@ def window(channel):
         live.set("\n".join(summary))
 
     def translate():
-        root.title(tr(f"RS · {control.en} tuning", f"RS 机械臂 · {control.zh}调参"))
+        hardware = config.get("hardware", "RS")
+        root.title(tr(f"{hardware} · {control.en} tuning", f"{hardware} 机械臂 · {control.zh}调参"))
         language.configure(text=tr("中文", "English"))
         for widget, text in captions:
             widget.configure(text=tr(*text))
@@ -350,6 +363,7 @@ def window(channel):
             root.destroy()
             return
         if packet:
+            previous = latest
             latest = packet
             if "phase" in packet:
                 show_notice(PanelText("Keep the return path clear and provide support at home.",
@@ -357,13 +371,18 @@ def window(channel):
                 for button in buttons.values():
                     button.state(["disabled"])
             else:
+                was_resuming = bool(previous and previous.get("resume_damping"))
                 active = packet["state"] == "ON"
                 if pending and packet["ack"] >= pending:
                     pending = 0
                     show_notice(PanelText(packet.get("message_en", packet["message"]), packet["message"]))
+                elif not pending and was_resuming != bool(packet.get("resume_damping")):
+                    show_notice(PanelText("Damping resumed.", "已自动恢复阻尼。") if active else PanelText("", ""))
                 if not pending:
                     for action, button in buttons.items():
                         allowed = active or (packet["state"] == "OFF" and action in ("switch", "apply"))
+                        if packet.get("resume_damping"):
+                            allowed = action == "switch"
                         button.state(["!disabled"] if allowed else ["disabled"])
             render()
         timer = root.after(80, refresh)
