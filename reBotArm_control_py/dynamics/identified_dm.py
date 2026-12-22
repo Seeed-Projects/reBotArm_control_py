@@ -6,13 +6,32 @@ import numpy as np
 import pinocchio as pin
 
 
-DM_PARAMS = Path(__file__).resolve().parents[2] / "calibration/dm/dm_real_identified_params.npz"
+_ROOT = Path(__file__).resolve().parents[2]
+DM_PARAMS = _ROOT / "calibration/dm/dm_real_identified_params.npz"
+BUNDLED_DM_PARAMS = _ROOT / "urdf/DM/identified" / DM_PARAMS.name
+DM_REFERENCE = "ReBot_Arm_DM_fixed_gripper.urdf"
 
 
-def load_dm_guidance_model(control_model, params=DM_PARAMS):
+def resolve_dm_params(params=None):
+    """Select a complete fit. Never mix a local file with a bundled one."""
+    if params is not None:
+        return Path(params).expanduser().absolute()
+    # A partial installation or dangling link must fail before opening the bus.
+    for path in (DM_PARAMS, DM_PARAMS.with_name(DM_REFERENCE)):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return DM_PARAMS
+    return BUNDLED_DM_PARAMS
+
+
+def load_dm_guidance_model(control_model, params=None):
     """Return a six-axis inertia model and its separately fitted gravity function."""
-    params = Path(params)
-    reference = params.with_name("ReBot_Arm_DM_fixed_gripper.urdf")
+    params = resolve_dm_params(params)
+    reference = params.with_name(DM_REFERENCE)
+    if not params.is_file():
+        raise FileNotFoundError(params)
     if not reference.is_file():
         raise FileNotFoundError(reference)
     source = pin.buildModelFromUrdf(str(reference))

@@ -4,6 +4,9 @@
 
 ```text
 DM/
+├── identified/
+│   ├── dm_real_identified_params.npz
+│   └── ReBot_Arm_DM_fixed_gripper.urdf
 ├── urdf/
 │   └── ReBot_Arm_DM.urdf
 └── meshes/
@@ -14,6 +17,7 @@ DM/
 ```
 
 - `urdf/ReBot_Arm_DM.urdf` 是当前 DM 主模型，包含机械臂与夹爪定义。
+- `identified/` 为案例 11 和 12 提供原装空夹爪参考辨识结果。NPZ 包含独立的重力回归系数、偏置和六轴惯量，运行时不开启摩擦前馈。配套的固定夹爪 URDF 不依赖网格，用于校验关节顺序、轴向、安装位姿和工具帧。只加载这个 URDF 无法还原辨识后的重力补偿。
 - `meshes/visual/` 包含 30 个仅用于 URDF 渲染和配色的分件。
 - `meshes/collision/` 包含 10 个 URDF 碰撞整件。
 - `meshes/shared/` 包含 4 个由 URDF 渲染和 MuJoCo 碰撞共用的夹指滑块、限位块网格。

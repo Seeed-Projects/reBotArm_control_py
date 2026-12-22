@@ -28,7 +28,7 @@ from reBotArm_control_py.controllers.cartesian_damping import (
     effective_mass_damping, impedance_torque_from_error,
 )
 from reBotArm_control_py.dynamics import compute_generalized_gravity
-from reBotArm_control_py.dynamics.identified_dm import DM_PARAMS, load_dm_guidance_model
+from reBotArm_control_py.dynamics.identified_dm import BUNDLED_DM_PARAMS, load_dm_guidance_model, resolve_dm_params
 from reBotArm_control_py.dynamics.rs_urdf import LOCAL_RS_URDF, load_rs_urdf
 from reBotArm_control_py.dynamics.hopcan_rs import load_fused_rs_model
 from reBotArm_control_py.dynamics.identified_rs import DEFAULT_RS_IDENTIFICATION, load_identified_rs_model
@@ -1268,15 +1268,18 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
             profile.add_argument("--isolated-bench", action="store_true",
                                  help="明确选择默认隔离台架，强制 OFF 启动，禁止手拖")
             profile.add_argument("--hand-guided", action="store_true",
-                                 help="普通手拖，默认原始 URDF，附加力矩初始 0.80 N·m，最高 1.50 N·m")
+                                 help="普通手拖，附加力矩初始 0.80 N·m，最高 1.50 N·m")
             parser.add_argument("--joint-stiffness", type=float,
                                 help="本次六轴关节弹簧刚度，单位 N·m/rad，范围同面板")
             parser.add_argument("--joint-damping", type=float,
                                 help="六轴关节弹簧的阻尼，单位 N·m·s/rad")
             parser.add_argument("--initial-torque-limit", type=float,
                                 help="本次 UI 启动附加力矩限幅，不超过面板可调上限，单位 N·m")
-        parser.add_argument("--params", nargs="?", type=Path, const=DM_PARAMS, metavar="NPZ",
-                            help="使用 DM 实机辨识参数，可指定 NPZ 路径。隔离台架默认加载本机辨识，普通手拖默认使用 DM URDF")
+        fit = parser.add_mutually_exclusive_group()
+        fit.add_argument("--params", nargs="?", type=Path, metavar="NPZ",
+                         help="指定 DM 辨识 NPZ。未指定路径时优先使用本机标定，否则使用仓库内置参数")
+        fit.add_argument("--dm-urdf", action="store_true",
+                         help="普通手拖改用原始 DM URDF，不加载辨识参数")
     else:
         gravity = parser.add_mutually_exclusive_group()
         gravity.add_argument("--urdf", type=Path, metavar="FILE",
@@ -1307,10 +1310,9 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
     confirm_bench = dm12 and not (args.hand_guided or args.isolated_bench)
     if dm12:
         args.isolated_bench = not args.hand_guided
-        if args.isolated_bench:
-            if args.params is None:
-                args.params = DM_PARAMS
-        else:
+        if args.isolated_bench and args.dm_urdf:
+            parser.error("隔离台架需要辨识参数，不能使用 --dm-urdf")
+        if args.hand_guided:
             joint_stiffness, joint_damping = 2.5, JOINT_DAMPING
             default_impedance_limit = DEFAULT_IMPEDANCE_TORQUE_LIMIT
             if args.torque_limit is not None and not 0 < args.torque_limit <= MAX_UI_TORQUE_LIMIT:
@@ -1371,12 +1373,10 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
         if dm:
             export = cfg["urdf_path"]
             args.gravity_model = "dm_urdf"
-            if args.params is not None:
-                export = args.params.expanduser().resolve()
-                if args.isolated_bench and not export.is_file():
-                    parser.error(f"隔离台架缺少本机辨识文件 {export}。请提供本机 --params NPZ，普通手拖请选择 --hand-guided")
+            if not args.dm_urdf:
+                export = resolve_dm_params(args.params)
                 model, gravity_fn = load_dm_guidance_model(model, export)
-                args.gravity_model = "dm_identified"
+                args.gravity_model = "dm_bundled" if export == BUNDLED_DM_PARAMS else "dm_identified"
         else:
             if all(value is None for value in (args.urdf, args.params, args.gravity_npz,
                                                args.gravity_model, args.identified_dynamics)):
@@ -1413,6 +1413,8 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
         parser.error(f"{label} 辨识模型加载失败：{error}")
     print(f"{label} 动力学模型 · {export}")
     if dm:
+        if args.gravity_model == "dm_bundled":
+            print("DM 内置参考辨识参数 · 原装空夹爪 · 请核对本机零位及配置")
         print("重力前馈 · DM 原始 URDF" if gravity_fn is None else
               "重力前馈 · DM 实机静态辨识 · 等效质量阻尼使用辨识惯量 · 摩擦前馈关闭")
     elif gravity_fn is None:

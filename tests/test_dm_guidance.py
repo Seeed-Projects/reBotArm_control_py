@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from example import rs_hand_guidance as guidance
+from reBotArm_control_py.dynamics import identified_dm
 
 
 EXAMPLES = Path(guidance.__file__).parent
@@ -53,6 +54,8 @@ class DmMotor:
 
 @pytest.fixture
 def rig(monkeypatch, tmp_path):
+    # Tests must not pick up calibration files from the developer's robot.
+    monkeypatch.setattr(identified_dm, "DM_PARAMS", tmp_path / "fit.npz")
     cfg = guidance.load_cfg("rebotarm_dm.yaml")
     motors = [DmMotor(i, q) for i, q in enumerate((.1, -.45, -.65, .1, -.1, .05), 1)]
     bus = Mock(spec=["add_damiao_motor", "close", "poll_feedback_once"])
@@ -101,11 +104,52 @@ def test_invalid_calibration_stops_before_connect(rig):
     rig.factory.assert_not_called()
 
 
+@pytest.mark.parametrize("example,flags", [(11, []), (12, []), (12, ["--hand-guided"])])
+def test_dm_fresh_checkout_uses_bundle(rig, example, flags, capsys):
+    for option in ([], ["--params"]):
+        assert rig.run(example, "--dry-run", *flags, *option, defaults=True) == 0
+        assert str(identified_dm.BUNDLED_DM_PARAMS) in capsys.readouterr().out
+    assert rig.run(example, "--preflight", *flags, defaults=True) == 0
+    assert all(m.sequence and not m.commands and not m.status for m in rig.motors)
+
+
+@pytest.mark.parametrize("example", [11, 12])
+def test_dm_local_fit_precedes_bundle_and_explicit_path_wins(rig, dm_fit, example, capsys):
+    local, _ = dm_fit
+    assert rig.run(example, "--dry-run", defaults=True) == 0
+    assert str(local) in capsys.readouterr().out
+    local.write_bytes(b"invalid calibration")
+    assert rig.run(example, "--preflight", defaults=True) == 2
+    rig.factory.from_dm_serial.assert_not_called()
+    assert rig.run(example, "--dry-run", "--params", str(identified_dm.BUNDLED_DM_PARAMS), defaults=True) == 0
+    assert str(identified_dm.BUNDLED_DM_PARAMS) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("missing", ["npz", "urdf", "broken_link"])
+def test_dm_incomplete_local_pair_stops_before_connect(rig, dm_fit, missing):
+    params, _ = dm_fit
+    if missing != "urdf":
+        params.unlink()
+    if missing != "npz":
+        params.with_name(identified_dm.DM_REFERENCE).unlink()
+    if missing == "broken_link":
+        params.symlink_to("missing.npz")
+    assert rig.run(11, "--preflight", defaults=True) == 2
+    rig.factory.from_dm_serial.assert_not_called()
+
+
+def test_dm_original_urdf_is_only_for_hand_guidance(rig, capsys):
+    for example in (11, 12):
+        assert rig.run(example, "--dm-urdf", "--dry-run") == 0
+        assert "DM 原始 URDF" in capsys.readouterr().out
+    assert rig.run(12, "--dm-urdf", "--preflight", defaults=True) == 2
+    rig.factory.from_dm_serial.assert_not_called()
+
+
 @pytest.mark.parametrize("example", [11, 12])
 def test_dm_drag_and_home(rig, example, monkeypatch):
-    model = guidance.load_robot_model(rig.cfg["urdf_path"])
-    q = np.array([m.pos for m in rig.motors])
-    gravity = guidance.compute_generalized_gravity(model, guidance.pad_q_for_model(model, q), model.createData())[:6]
+    # Recorded gravity regression for the rig's initial six joint positions.
+    gravity = [-.07675475, -.66161911, -7.06270294, -1.85957683, .01065140, -.01090979]
     samples = []
 
     def operator():
@@ -121,7 +165,7 @@ def test_dm_drag_and_home(rig, example, monkeypatch):
     monkeypatch.setattr(guidance, "read_drag_command", operator)
     assert rig.run(example, "--channel", "can1", "--start-on") == 0
     rig.factory.assert_called_once_with("can1")
-    np.testing.assert_allclose(samples[0], gravity)
+    np.testing.assert_allclose(samples[0], gravity, atol=1e-8)
     assert not np.allclose(samples[2], gravity)
     for motor in rig.motors:
         motor.ensure_mode.assert_called_once_with(guidance.Mode.MIT, 1000)
@@ -130,6 +174,7 @@ def test_dm_drag_and_home(rig, example, monkeypatch):
     if example == 12:
         with rig.output.open() as file:
             rows = list(csv.DictReader(file))
+        assert rows[0]["gravity_model"] == "dm_bundled"
         assert rows and float(rows[1]["position_error_mm"]) > 0.
         marked, = [row for row in rows if row["release_mark"] == "1"]
         assert [float(marked[f"stiffness_{axis}"]) for axis in "xyz"] == [45., 45., 55.]
@@ -290,7 +335,7 @@ def test_dm_rotor_overtemperature_interrupts_drag(rig, monkeypatch):
 
 
 @pytest.fixture
-def dm_fit(rig, tmp_path, monkeypatch):
+def dm_fit(rig, tmp_path):
     # A reproducible local fit without requiring the workstation's private calibration.
     model = guidance.load_robot_model(rig.cfg["urdf_path"])
     pin = guidance.pin
@@ -302,7 +347,7 @@ def dm_fit(rig, tmp_path, monkeypatch):
         if joint.get("name") in ("finger_left", "finger_right"):
             joint.set("type", "fixed")
     tree.write(reference)
-    params = tmp_path / "fit.npz"
+    params = identified_dm.DM_PARAMS
     blocks = np.stack([fixed.inertias[i].toDynamicParameters() for i in range(1, 7)])
     offset = np.arange(6) * .01
     np.savez(params, model="dm", mode="real", two_stage=True, dynamic_only_regressor=True,
@@ -310,7 +355,6 @@ def dm_fit(rig, tmp_path, monkeypatch):
              static_offset=offset, pi_phys=blocks.ravel())
     q = np.array([m.pos for m in rig.motors])
     expected = pin.computeGeneralizedGravity(fixed, fixed.createData(), q) + offset
-    monkeypatch.setattr(guidance, "DM_PARAMS", params)
     return params, expected
 
 

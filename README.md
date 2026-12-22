@@ -15,6 +15,20 @@ For complete usage instructions, please refer to the official wiki:
 - **DM Version (Damiao Motors)**: [https://wiki.seeedstudio.com/rebot_arm_b601_dm_pinocchio_meshcat/](https://wiki.seeedstudio.com/rebot_arm_b601_dm_pinocchio_meshcat/)
 - **RS Version (RobStride Motors)**: [https://wiki.seeedstudio.com/rebot_arm_b601_rs_pinocchio_meshcat/](https://wiki.seeedstudio.com/rebot_arm_b601_rs_pinocchio_meshcat/)
 
+## B601-DM guidance and impedance
+
+Examples 11 and 12 include a [reference fit](urdf/DM/identified/) for a B601-DM with the stock empty gripper. No separate calibration download is needed. Verify the selected path and settings offline first.
+
+```bash
+.venv/bin/python example/11_dm_hand_guided_damping.py --dry-run
+.venv/bin/python example/12_dm_cartesian_impedance.py --dry-run
+.venv/bin/python example/12_dm_cartesian_impedance.py --hand-guided --dry-run
+```
+
+An explicit `--params FILE` takes priority over a local `calibration/dm/dm_real_identified_params.npz`, followed by the bundled fit. Keep the matching `ReBot_Arm_DM_fixed_gripper.urdf` beside the NPZ. An incomplete local pair or failed validation stops startup before connecting. Move both local files away to restore the bundled fit. For the original URDF, add `--dm-urdf` to example 11 or to example 12 with `--hand-guided`.
+
+**Example 12 defaults to an isolated bench with a 5.0 N·m added torque limit. Never move the arm by hand in this mode.** Use `--hand-guided` for manual operation. Verify the arm's zero positions, gripper and load, provide independent support and clear the return path. Use `--preflight` for a read-only hardware check. During a live run, the motors are enabled even with impedance off.
+
 ## Current RS model
 
 The current RS URDF uses measured masses and centers of mass. The model totals 6.5503 kg. Each gripper finger weighs 55.9 g and has 0–50 mm of travel. [URDF source](urdf/RS/urdf/ReBot_Arm_RS.urdf)
