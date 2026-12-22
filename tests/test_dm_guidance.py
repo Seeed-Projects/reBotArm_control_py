@@ -71,9 +71,12 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "rs_hand_guidance", guidance)
     output = tmp_path / "run.csv"
 
-    def run(example, *flags):
+    def run(example, *flags, defaults=False):
         script = next(EXAMPLES.glob(f"{example}_dm_*.py"))
-        with patch.object(sys, "argv", [str(script), "--no-ui", "--output", str(output), *flags]), pytest.raises(SystemExit) as exc:
+        options = [] if defaults else ["--no-ui"]
+        if example == 12 and not defaults and "--isolated-bench" not in flags:
+            options.append("--hand-guided")
+        with patch.object(sys, "argv", [str(script), *options, "--output", str(output), *flags]), pytest.raises(SystemExit) as exc:
             runpy.run_path(str(script), run_name="__main__")
         return exc.value.code
 
@@ -140,7 +143,7 @@ def test_dm_drag_and_home(rig, example, monkeypatch):
 @pytest.mark.parametrize("ui", ["--ui", "--no-ui"])
 def test_dm_impedance_torque_ceiling(rig, ui):
     assert rig.run(12, "--dry-run", "--torque-limit", "1.5", ui) == 0
-    assert rig.run(12, "--dry-run", "--torque-limit", "1.51", ui) == (2 if ui == "--ui" else 0)
+    assert rig.run(12, "--dry-run", "--torque-limit", "1.51", ui) == 2
 
 
 @pytest.mark.parametrize("failure", ["missing", "cached", "fault", "hot", "wrong_id"])
@@ -286,7 +289,8 @@ def test_dm_rotor_overtemperature_interrupts_drag(rig, monkeypatch):
     assert all(m.status == 0 for m in rig.motors)
 
 
-def test_dm_identified_impedance_and_gravity(rig, tmp_path, monkeypatch):
+@pytest.fixture
+def dm_fit(rig, tmp_path, monkeypatch):
     # A reproducible local fit without requiring the workstation's private calibration.
     model = guidance.load_robot_model(rig.cfg["urdf_path"])
     pin = guidance.pin
@@ -306,6 +310,12 @@ def test_dm_identified_impedance_and_gravity(rig, tmp_path, monkeypatch):
              static_offset=offset, pi_phys=blocks.ravel())
     q = np.array([m.pos for m in rig.motors])
     expected = pin.computeGeneralizedGravity(fixed, fixed.createData(), q) + offset
+    monkeypatch.setattr(guidance, "DM_PARAMS", params)
+    return params, expected
+
+
+def test_dm_identified_impedance_and_gravity(rig, dm_fit, monkeypatch):
+    params, expected = dm_fit
     commands = iter(["on", None, "q"])
     monkeypatch.setattr(guidance, "read_drag_command", lambda: next(commands))
     assert rig.run(12, "--params", str(params)) == 0
@@ -576,7 +586,7 @@ def test_isolated_bench_rejects_invalid_modes_before_connect(rig, example, flags
     rig.factory.from_dm_serial.assert_not_called()
 
 
-def test_dm12_bench_requires_valid_start_pose(rig):
+def test_dm12_bench_requires_valid_start_pose(rig, dm_fit):
     rig.motors[1].pos = np.deg2rad(.470)
     assert rig.run(12, "--ui", "--isolated-bench", "--initial-torque-limit", "5", "--preflight") == 1
     for motor in rig.motors:
@@ -584,8 +594,8 @@ def test_dm12_bench_requires_valid_start_pose(rig):
         assert motor.sequence and not motor.commands and motor.status == 0
 
 
-@pytest.mark.parametrize("stiffness,flags", [(2.5, []), (3., ["--joint-stiffness", "3.0"])])
-def test_dm12_bench_only_raises_active_impedance_limit(rig, monkeypatch, stiffness, flags):
+@pytest.mark.parametrize("stiffness,flags", [(3., []), (2.5, ["--joint-stiffness", "2.5"])])
+def test_dm12_bench_only_raises_active_impedance_limit(rig, dm_fit, monkeypatch, stiffness, flags):
     from contextlib import nullcontext
 
     panel = Mock()
@@ -629,3 +639,52 @@ def test_dm12_bench_only_raises_active_impedance_limit(rig, monkeypatch, stiffne
     assert brake.called and all(call.args[-1] == 1.5 for call in brake.call_args_list)
     assert settle.call_args.args[3] == 1.5
     assert all(m.pos == pytest.approx(0.) and m.status == 0 for m in rig.motors)
+
+
+def test_dm12_default_bench_session(rig, dm_fit, monkeypatch):
+    from contextlib import nullcontext
+
+    panel = Mock()
+    panel.read.return_value = None
+    open_panel = Mock(return_value=nullcontext(panel))
+    monkeypatch.setattr(guidance, "open_panel", open_panel)
+    commands = iter([None, "on", None, "q"])
+    monkeypatch.setattr(guidance, "read_drag_command", lambda: next(commands))
+
+    def confirm(prompt):
+        assert "BENCH" in prompt
+        rig.factory.from_dm_serial.assert_not_called()
+        return "BENCH"
+
+    monkeypatch.setattr("builtins.input", confirm)
+    assert rig.run(12, defaults=True) == 0
+    initial, ceiling, mode, joints = open_panel.call_args.args
+    assert (initial.joint_k, initial.joint_d, initial.torque_limit, ceiling[-1]) == (3., .1, 5., 5.)
+    assert (mode, initial.ratio, joints) == ("mass", .6, True)
+    np.testing.assert_array_equal(initial.stiffness, [45, 45, 55, 2, 2, 2])
+    with rig.output.open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[0]["impedance_on"] == "0" and float(rows[0]["peak_task_nm"]) == 0.
+    assert rows[1]["gravity_model"] == "dm_identified" and rows[1]["impedance_on"] == "1"
+    assert [float(rows[1][k]) for k in ("joint_stiffness", "joint_damping", "torque_limit_nm")] == [3., .1, 5.]
+    assert all(m.status == 0 for m in rig.motors)
+
+
+def test_dm12_cancel_before_connect_and_missing_fit(rig, dm_fit, monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    assert rig.run(12, defaults=True) == 1
+    dm_fit[0].unlink()
+    assert rig.run(12, defaults=True) == 2
+    rig.factory.from_dm_serial.assert_not_called()
+    rig.factory.assert_not_called()
+
+
+@pytest.mark.parametrize("flags", [[], ["--params"]])
+def test_dm12_default_check_modes_never_enable(rig, dm_fit, flags, capsys):
+    assert rig.run(12, "--dry-run", *flags, defaults=True) == 0
+    rig.factory.from_dm_serial.assert_not_called()
+    assert rig.run(12, "--preflight", *flags, defaults=True) == 0
+    log = capsys.readouterr().out
+    assert log.count("每轴刚度 3 N·m/rad · 每轴阻尼 0.1 N·m·s/rad") == 2
+    assert log.count("限幅 5 N·m") == 2
+    assert all(not m.commands and not m.status for m in rig.motors)

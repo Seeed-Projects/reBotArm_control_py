@@ -1246,8 +1246,9 @@ def run(args, cfg, model, frame_id, joints, output, *, gravity_fn=None):
 
 
 def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness=JOINT_STIFFNESS,
-         default_impedance_limit=DEFAULT_IMPEDANCE_TORQUE_LIMIT, **defaults):
+         joint_damping=JOINT_DAMPING, default_impedance_limit=DEFAULT_IMPEDANCE_TORQUE_LIMIT, **defaults):
     dm = hardware == "dm"
+    dm12 = dm and defaults.get("impedance", False)
     label = hardware.upper()
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--impedance", action="store_true", help="手动拖动时增加末端位姿弹簧和阻尼")
@@ -1262,17 +1263,20 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
     parser.add_argument("--damping-ratio", type=float, help="等效质量模式的目标阻尼比")
     parser.add_argument("--joint-impedance", action=argparse.BooleanOptionalAction, default=False, help="开启末端阻抗并叠加 joint1 至 joint6 各自的弹簧和阻尼")
     if dm:
-        if defaults.get("impedance"):
-            parser.add_argument("--isolated-bench", action="store_true",
-                                help="仅供隔离工装测试，面板附加力矩最高 5 N·m，启动强制 OFF，禁止手拖")
+        if dm12:
+            profile = parser.add_mutually_exclusive_group()
+            profile.add_argument("--isolated-bench", action="store_true",
+                                 help="明确选择默认隔离台架，强制 OFF 启动，禁止手拖")
+            profile.add_argument("--hand-guided", action="store_true",
+                                 help="普通手拖，默认原始 URDF，附加力矩初始 0.80 N·m，最高 1.50 N·m")
             parser.add_argument("--joint-stiffness", type=float,
                                 help="本次六轴关节弹簧刚度，单位 N·m/rad，范围同面板")
-            parser.add_argument("--joint-damping", type=float, default=JOINT_DAMPING,
+            parser.add_argument("--joint-damping", type=float,
                                 help="六轴关节弹簧的阻尼，单位 N·m·s/rad")
             parser.add_argument("--initial-torque-limit", type=float,
                                 help="本次 UI 启动附加力矩限幅，不超过面板可调上限，单位 N·m")
         parser.add_argument("--params", nargs="?", type=Path, const=DM_PARAMS, metavar="NPZ",
-                            help="使用 DM 实机辨识参数，可指定 NPZ 路径。未传此选项时使用 DM URDF")
+                            help="使用 DM 实机辨识参数，可指定 NPZ 路径。隔离台架默认加载本机辨识，普通手拖默认使用 DM URDF")
     else:
         gravity = parser.add_mutually_exclusive_group()
         gravity.add_argument("--urdf", type=Path, metavar="FILE",
@@ -1296,9 +1300,25 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--preflight", action="store_true", help="连接设备，只读检查六轴位置和关节限位")
     checks.add_argument("--dry-run", action="store_true", help="检查配置和模型并打印试验参数")
-    parser.set_defaults(base_kd=base_kd, joint_stiffness=joint_stiffness, joint_damping=JOINT_DAMPING,
-                        initial_torque_limit=None, isolated_bench=False, **defaults)
+    parser.set_defaults(base_kd=base_kd, initial_torque_limit=None, isolated_bench=False, **defaults)
     args = parser.parse_args()
+    # Older commands without a profile used hand guidance. Require an explicit
+    # choice before connecting a live drive with the higher bench limit.
+    confirm_bench = dm12 and not (args.hand_guided or args.isolated_bench)
+    if dm12:
+        args.isolated_bench = not args.hand_guided
+        if args.isolated_bench:
+            if args.params is None:
+                args.params = DM_PARAMS
+        else:
+            joint_stiffness, joint_damping = 2.5, JOINT_DAMPING
+            default_impedance_limit = DEFAULT_IMPEDANCE_TORQUE_LIMIT
+            if args.torque_limit is not None and not 0 < args.torque_limit <= MAX_UI_TORQUE_LIMIT:
+                parser.error(f"--hand-guided 的 --torque-limit 须大于 0 且不超过 {MAX_UI_TORQUE_LIMIT:.2f} N·m")
+    if not dm12 or args.joint_stiffness is None:
+        args.joint_stiffness = joint_stiffness
+    if not dm12 or args.joint_damping is None:
+        args.joint_damping = joint_damping
     if args.joint_impedance:
         args.impedance = True
     if args.impedance and getattr(args, "startup_damping", False):
@@ -1311,7 +1331,7 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
     if not np.isfinite(args.damping_ratio) or args.damping_ratio <= 0:
         parser.error("--damping-ratio 必须为有限正值")
     default_limit = default_impedance_limit if args.impedance else .25
-    if dm and defaults.get("impedance") and not 0 <= args.joint_stiffness <= 2 * JOINT_STIFFNESS:
+    if dm12 and not 0 <= args.joint_stiffness <= 2 * JOINT_STIFFNESS:
         parser.error(f"--joint-stiffness 须在 0 至 {2 * JOINT_STIFFNESS:g} 范围内")
     if not 0 <= args.joint_damping <= 2 * JOINT_DAMPING:
         parser.error(f"--joint-damping 须在 0 至 {2 * JOINT_DAMPING:g} 范围内")
@@ -1353,6 +1373,8 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
             args.gravity_model = "dm_urdf"
             if args.params is not None:
                 export = args.params.expanduser().resolve()
+                if args.isolated_bench and not export.is_file():
+                    parser.error(f"隔离台架缺少本机辨识文件 {export}。请提供本机 --params NPZ，普通手拖请选择 --hand-guided")
                 model, gravity_fn = load_dm_guidance_model(model, export)
                 args.gravity_model = "dm_identified"
         else:
@@ -1444,6 +1466,15 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
     output = args.output or Path("logs") / f"{hardware}_cartesian_{mode}_{datetime.now():%Y%m%d_%H%M%S_%f}.csv"
     if not args.preflight and not sys.stdin.isatty():
         parser.error("请从现场交互终端启动手动拖动，以便输入 q 或按 Ctrl+C 退出")
+    if confirm_bench and not args.preflight:
+        try:
+            choice = input("隔离台架禁止手拖。确认独立防坠、急停就绪、人员撤离且回零路径清空后输入 BENCH。"
+                           "其他输入退出，普通手拖请使用 --hand-guided。\n")
+        except (EOFError, KeyboardInterrupt, OSError):
+            return 130
+        if choice.strip() != "BENCH":
+            print("已取消，未连接电机。")
+            return 1
     if not args.preflight:
         if output.exists():
             parser.error(f"CSV 已存在：{output}")

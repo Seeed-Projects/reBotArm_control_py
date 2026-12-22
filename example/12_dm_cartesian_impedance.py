@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""B601-DM 笛卡尔阻抗。就绪后默认 OFF，六轴基础 Kd 为 0，仅重力补偿。停稳后输入 on 捕获当前位姿作为弹簧参考。
-默认叠加六轴关节弹簧。输入 off 关闭阻抗，输入 q 或关闭窗口会请求回零、卸力和失能。"""
+"""B601-DM 笛卡尔阻抗。默认使用本机辨识参数和隔离台架设置，禁止手拖。
+普通手动拖动请指定 --hand-guided。启动时阻抗 OFF，电机已使能并补偿重力。
+停稳后输入 on 记录弹簧参考，off 关闭阻抗，q 或关闭窗口请求回零退出。"""
 
 import rs_hand_guidance as guidance
 
@@ -8,7 +9,8 @@ import rs_hand_guidance as guidance
 if __name__ == "__main__":
     raise SystemExit(guidance.main(
         description=__doc__, hardware="dm", impedance=True, joint_impedance=True,
-        base_kd=(0.,) * 6, joint_stiffness=2.5,
+        base_kd=(0.,) * 6, joint_stiffness=3.0, joint_damping=.10,
+        default_impedance_limit=guidance.DM12_BENCH_TORQUE_LIMIT,
         damping_mode="mass", damping_ratio=.6,
         stiffness=(45., 45., 55., 2., 2., 2.),
     ))
