@@ -521,10 +521,9 @@ class JointGroup:
         return np.array(out, dtype=np.float64)
 
     def get_velocities(self, request_feedback: bool = True) -> np.ndarray:
-        # NOTE (RobStride): the cached state has the same staleness problem as
-        # get_positions, and the mechVel param (0x701A) was measured NOT to be
-        # rad/s on RS firmware (inconsistent scale/sign vs dq/dt, 2026-07-17).
-        # For a live velocity on RobStride, finite-difference get_positions().
+        # RobStride: this returns cached status velocity, which can be stale.
+        # It does not read the mechVel parameter (0x701B). For a live estimate,
+        # finite-difference fresh position samples using their actual timestamps.
         if request_feedback:
             self._request_feedback()
         return np.array([

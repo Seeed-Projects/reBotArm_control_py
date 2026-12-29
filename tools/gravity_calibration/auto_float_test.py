@@ -35,7 +35,7 @@ from motorbridge import Controller, Mode
 VENDOR_URDF = str(Path(__file__).resolve().parents[2] / "urdf/RS/urdf/ReBot_Arm_RS.urdf")
 PR3_MASSES = {2: 1.552, 3: 1.252, 4: 0.46, 5: 0.20120457182895, 6: 0.1}  # link idx -> kg
 
-MECH_POS, MECH_VEL = 0x7019, 0x701A
+MECH_POS = 0x7019
 MODELS = ["rs-06", "rs-06", "rs-06", "rs-00", "rs-00", "rs-00"]
 JOINTS = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
 
@@ -185,7 +185,7 @@ kd = KD_ACT[args.joint]
 _fd = {"q": float(q6[J]), "t": time.time()}
 
 def fd_vel(q6):
-    """mechVel(0x701A) scale is bogus on this firmware — use finite difference."""
+    """Estimate joint velocity from successive mechPos samples."""
     t = time.time()
     v = (float(q6[J]) - _fd["q"]) / max(t - _fd["t"], 1e-4)
     _fd["q"], _fd["t"] = float(q6[J]), t

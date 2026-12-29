@@ -7,9 +7,12 @@ SocketCAN `can0` @ 1 Mbps). Requires `motorbridge`, `pinocchio`, `numpy`.
 **Safety model:** the PD loop is always in command during identification
 (no open-loop feedforward while measuring); torque feedforwards soft-start
 over 2 s; every abort FREEZES with a PD hold (never torque-off — a loaded
-arm free-falls); velocity aborts use finite differences of mechPos
-(`mechVel` 0x701A is not rad/s on this firmware). Keep a hand on the e-stop
-anyway.
+arm free-falls). Velocity aborts use finite differences of `mechPos`
+(`0x7019`). Keep a hand on the e-stop.
+
+`pd_sweep_id.py` logs `mechVel` (`0x701B`, rad/s) as `vel_param` for comparison.
+Earlier versions logged filtered current (`iqf`, `0x701A`, A) under the same
+key. Do not use those values to assess velocity accuracy.
 
 ## Scripts
 

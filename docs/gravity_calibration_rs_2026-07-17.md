@@ -44,8 +44,11 @@ nothing to tune there. The residual ~5% on j2/j3 is at the method's floor
 3. **Friction**: 0.2–0.5 N·m Coulomb per joint — on the wrist joints this is
    comparable to or larger than gravity itself. Position-loop stiffness or a
    friction model has to cover it; masses cannot.
-4. **mechVel (0x701A) is not rad/s on this firmware** (measured 2.6–4.8× vs
-   dq/dt with inconsistent sign) — finite-difference mechPos for velocity.
+4. **Correction to the velocity comparison.** The original sweep read
+   filtered current (`iqf`, `0x701A`, A) as `vel_param`. To assess the scale
+   and sign of the velocity feedback, repeat the comparison using
+   [`mechVel` (`0x701B`, rad/s)](https://github.com/RobStride/Python_Sample/blob/cbf977e56c842d57a65f3f17c1b1ecaef002c424/robstride_dynamics/protocol.py#L79-L81).
+   The torque estimate and velocity checks used finite differences of `mechPos`.
 
 ## Method notes / gotchas for re-running
 
