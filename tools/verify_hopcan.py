@@ -1,7 +1,7 @@
 """Compare SDK inference with Hopcan's held-out recorded torques, without acquiring data.
 
 Run with the SDK's identification and simulation extras and the explicit local
-checkout of the Hopcan PR. No motor connection and no training are performed.
+checkout of hopcan/Parameter-Identification. No motor connection and no training are performed.
 """
 import argparse
 import hashlib
