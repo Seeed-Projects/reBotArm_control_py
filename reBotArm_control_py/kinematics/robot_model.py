@@ -11,7 +11,9 @@ import numpy as np
 import pinocchio as pin
 import yaml
 
-_cfg_dir = Path(__file__).resolve().parents[2] / "config"
+from .._resources import ASSETS
+
+_cfg_dir = ASSETS / "config"
 _global_cfg = _cfg_dir / "rebotarm.yaml"
 _project_root = _cfg_dir.parent
 
@@ -58,7 +60,15 @@ def _resolve_urdf(urdf_path: str | None = None) -> Tuple[str, List[str]]:
 
 def load_robot_model(urdf_path: str | None = None) -> pin.Model:
     path, _ = _resolve_urdf(urdf_path)
-    return pin.buildModelFromUrdf(path)
+    model = pin.buildModelFromUrdf(str(path))
+    # Both B601 variants include the display gear in the measured palm inertia.
+    # Keep the two finger slides, but never expose a ninth, singular DOF.
+    if model.existJointName("pinion_joint"):
+        gear = model.getJointId("pinion_joint")
+        if model.inertias[gear].mass != 0:
+            raise ValueError("Expected a massless B601 display pinion")
+        model = pin.buildReducedModel(model, [gear], pin.neutral(model))
+    return model
 
 
 def get_end_effector_frame() -> str:
@@ -78,13 +88,20 @@ def get_joint_limits(model: pin.Model) -> List[Tuple[float, float]]:
     limits = []
     for name in get_joint_names(model):
         jid = model.getJointId(name)
-        lo, hi = float(model.lowerPositionLimit[jid]), float(model.upperPositionLimit[jid])
+        index = model.joints[jid].idx_q
+        lo, hi = float(model.lowerPositionLimit[index]), float(model.upperPositionLimit[index])
         limits.append((-np.inf, np.inf) if np.isinf(lo) and np.isinf(hi) else (lo, hi))
     return limits
 
 
 def get_end_effector_frame_id(model: pin.Model) -> int:
-    return model.getFrameId(get_end_effector_frame())
+    name = get_end_effector_frame()
+    if not model.existFrame(name) and name in ("gripper_end", "end_link"):
+        # An explicitly supplied model may be the other B601 variant.
+        name = "end_link" if name == "gripper_end" else "gripper_end"
+    if not model.existFrame(name):
+        raise ValueError(f"Missing end-effector frame {name}")
+    return model.getFrameId(name)
 
 
 def get_arm_joint_count(model: pin.Model, end_frame_id: int | None = None) -> int:
