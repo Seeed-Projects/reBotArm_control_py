@@ -401,7 +401,8 @@ def parse_args():
     parser.add_argument("--dry-run", action="store_true", help="仅预览计划，不连接 CAN（无模式时默认）")
     parser.add_argument("--resume", type=Path, metavar="DIR", help="续采静态会话，可与 --all 合用")
     parser.add_argument("--static-params", type=Path, help="为动态阶段指定本机静力学 NPZ")
-    parser.add_argument("--hopcan-dir", type=Path, default=dynamic.HOPCAN_DIR, help="Hopcan 动力学原仓库")
+    parser.add_argument("--hopcan-dir", type=Path, default=dynamic.HOPCAN_DIR,
+                        help="Hopcan Parameter-Identification 根目录或其动力学子目录")
     parser.add_argument("--speed", type=float, default=.5, help="动态轨迹倍速，默认 0.5，最大 1")
     parser.add_argument("--channel", default="can0")
     parser.add_argument("--output", type=Path, help="指定 .urdf 只导出单文件，指定 .npz 或默认时同时保留 NPZ")
@@ -418,7 +419,7 @@ def parse_args():
         parser.error("--speed 必须在 (0, 1] 内")
     if args.dry_run and (args.fit or args.fit_dynamic or args.export_urdf):
         parser.error("离线拟合与轨迹预览请选择一种")
-    args.hopcan_dir = args.hopcan_dir.expanduser().resolve()
+    args.hopcan_dir = dynamic.dynamic_directory(args.hopcan_dir)
     return args
 
 

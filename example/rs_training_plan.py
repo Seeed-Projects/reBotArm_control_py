@@ -1,9 +1,10 @@
-"""Local adaptation of the pinned Hopcan RS plan for example 13.
+"""Use Hopcan's five-segment RS plan and preprocess legacy recordings.
 
 The original fourth excitation folds the gripper towards the upper arm.
 Measured poses from both speeds showed mesh overlap near this segment.
 Never join the two sides of that gap as raw samples.
 """
+from hashlib import sha256
 import json
 import runpy
 
@@ -13,7 +14,7 @@ import numpy as np
 # Zero-based, stationary knots in the SHA-verified 50 Hz training CSV.
 # Segment 3 ends at 33 s. Segment 5 starts at 46 s. The two transitions
 # around segment 4 are part of the exclusion, even at a different speed.
-END_2, START_3, END_3, START_5 = 1125, 1250, 1650, 2300
+END_3, START_5 = 1650, 2300
 KEEP = (slice(None, END_3 + 1), slice(START_5, None))
 CUTOFF_HZ = 2.5
 TRIM = 100
@@ -24,36 +25,19 @@ FOLD_PAIRS = (("gripper_end_0", "link2_2"), ("gripper_end_1", "link2_1"),
               ("gripper_end_2", "link1_0"), ("gripper_end_2", "link2_2"))
 
 
-def original(source, split):
-    return np.loadtxt(source / f"result/generate_traj/rs_{split}_traj.csv",
-                      delimiter=",", skiprows=1)
-
-
-def training_plan(plan):
-    """Retain excitations 1–3 and 5–6 at their original sample interval."""
-    t, q = plan[:, 0], plan[:, 1:]
-    # A direct 3 -> 5 interpolation exceeds the original 0.50 m horizontal
-    # reach. Retrace the existing 2 -> 3 transition to the stationary centre
-    # of 2, then use Hopcan's rest-to-rest quintic to the centre of 5.
-    steps = START_3 - END_2
-    back = q[END_2:START_3][::-1]  # exclude the shared endpoint at 3
-    u = np.arange(1, steps, dtype=float)[:, None] / steps
-    blend = u**3 * (10 + u * (-15 + 6 * u))
-    forward = q[END_2] + blend * (q[START_5] - q[END_2])
-    positions = np.vstack((q[KEEP[0]], back, forward, q[KEEP[1]]))
-    return np.column_stack((t[:len(positions)], positions))
+PLAN_DIGESTS = {
+    "train": "f9220872cb426622084a9476c913887946c7837464f1584e57ccf0c264ace40f",
+    "val": "4e63380fc037726d9942285ec613b5eda9da90ec689ece3080261b81f7a6a5d4",
+}
 
 
 def write_plan(source, split, path):
-    """Use the same serialized commands for offline preview and real collection."""
-    plan = original(source, split)
-    if split == "train":
-        plan = training_plan(plan)
-        print(f"RS 训练 · 已移除原第 4 段及进出过渡，保留 1、2、3、5、6 段 · {len(plan)} 点",
-              flush=True)
-    with path.open("x", encoding="utf-8") as stream:
-        np.savetxt(stream, plan, delimiter=",", fmt=["%.6f"] + ["%.8f"] * 6,
-                   header="time,joint1,joint2,joint3,joint4,joint5,joint6", comments="")
+    """Snapshot the upstream CSV byte-for-byte for collection and resume checks."""
+    raw = (source / f"result/generate_traj/rs_{split}_traj.csv").read_bytes()
+    if sha256(raw).hexdigest() != PLAN_DIGESTS[split]:
+        raise ValueError(f"Hopcan RS {split} 轨迹校验失败")
+    with path.open("xb") as stream:
+        stream.write(raw)
     return np.loadtxt(path, delimiter=",", skiprows=1)
 
 
@@ -116,10 +100,10 @@ def fit_inputs(source, records, folder):
     """Exclude the same motion from legacy full-route recordings at any speed."""
     with np.load(records[0], allow_pickle=False) as train:
         actual = train["q_des"]
-    old = original(source, "train")[:, 1:]
-    # The collector reads an eight-decimal CSV. Accept the full-precision
-    # equivalent from the upstream NPZ as well, without matching by size alone.
-    if actual.shape != old.shape or not np.allclose(actual, old, rtol=0, atol=5.1e-9):
+    # Share the pinned collector's full-command fingerprint. The current
+    # upstream CSV already omits the fold and must never be trimmed again.
+    collector = runpy.run_path(str(source / "src/collect_hardware_dynamic.py"))
+    if not collector["is_legacy_rs_train"](actual):
         return records, ["--vel-mode", "diff", "--trim-edges", str(TRIM),
                          "--filter-cutoff", str(CUTOFF_HZ)]
 

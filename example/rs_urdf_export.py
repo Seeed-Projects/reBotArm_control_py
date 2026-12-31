@@ -11,9 +11,9 @@ import numpy as np
 import pinocchio as pin
 
 from reBotArm_control_py.actuator import load_cfg
-from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, bind_fused_rs_model
+from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, bind_fused_rs_export
 from reBotArm_control_py.dynamics.rs_urdf import LOCAL_RS_URDF, TEMPLATE, encode_rs_urdf, load_rs_urdf
-from reBotArm_control_py.dynamics.static_rs import load_custom_rs_gravity, read_rs_fit
+from reBotArm_control_py.dynamics.static_rs import load_custom_rs_gravity, read_rs_fit, step_gravity
 from reBotArm_control_py.kinematics import load_robot_model
 
 URDF_NAME = "ReBot_Arm_RS_identified.urdf"
@@ -35,18 +35,23 @@ def publish(model, source, output, env, *, hopcan=None, expected_digest=None):
         folder = Path(temp)
         standard = TEMPLATE
         if hopcan is not None:
-            reference, gravity = bind_fused_rs_model(model, fit)
+            reference, gravity, current = bind_fused_rs_export(model, fit)
+            # Both SDK templates are mesh-free. Use the same joint frames
+            # as the dynamic regressor, including for older archived fits.
+            template = TEMPLATE.with_name("rebot_rs_step.urdf") if current else TEMPLATE
             # The upstream script enables pickle. Pass a fresh numeric archive
             # containing only the fields it consumes, never a user archive.
             fields = ("two_stage", "base_cols", "beta_inertial", "static_idx_g", "static_pi_g", "fv", "fc")
             np.savez(folder / "input.npz", **{k: fit[k] for k in fields})
             standard = folder / "standard.urdf"
             subprocess.run([sys.executable, "src/export_identified_urdf.py", "--model", "rs",
-                            "--urdf", str(TEMPLATE), "--params", str(folder / "input.npz"),
+                            "--urdf", str(template), "--params", str(folder / "input.npz"),
                             "--out", str(standard)], check=True, cwd=hopcan, env=env)
         else:
             reference = model
             gravity, verified = load_custom_rs_gravity(model, source)
+            if step_gravity(fit["idx_g"]):
+                standard = TEMPLATE.with_name("rebot_rs_step.urdf")
             if verified != digest:
                 raise ValueError("静态参数在校验后发生变化")
         xml = encode_rs_urdf(standard, model, fit, fused=hopcan is not None)

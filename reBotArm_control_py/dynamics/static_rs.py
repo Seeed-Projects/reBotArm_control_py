@@ -29,6 +29,19 @@ def _builtin(variant):
     return raw
 
 
+# The legacy 121-pose fit and the pinned unified repository's RS example
+# have different QR pivots. Keep the allowlist narrow for unlabelled files.
+LEGACY_COLUMNS = (5, 6, 9, 10, 13, 14, 17, 18, 21, 22)
+STEP_COLUMNS = (5, 6, 9, 10, 13, 18, 19, 21, 22, 23)
+
+
+def step_gravity(indices):
+    columns = tuple(sorted(indices.tolist()))
+    if columns not in (LEGACY_COLUMNS, STEP_COLUMNS):
+        raise ValueError("RS 重力回归列不匹配")
+    return columns == STEP_COLUMNS
+
+
 def _bind(model, fit):
     if model.nq != 6 or model.nv != 6 or list(model.names)[1:] != fit["joint_names"].tolist():
         raise ValueError("RS 静态辨识需要匹配的六轴关节模型")
@@ -37,7 +50,8 @@ def _bind(model, fit):
     columns = 10 * (indices // 4) + indices % 4
     weights = fit["pi_hat"][:len(indices)]
     bias = fit["offset"]  # The tail of pi_hat must not be added a second time.
-    model = regression_model(model)
+    if not step_gravity(indices):
+        model = regression_model(model)
     data = model.createData()
     zero = np.zeros(6)
 
@@ -59,14 +73,20 @@ def _validate_custom(fit):
             or fit["idx_f"].shape != (0,)):
         raise ValueError("需要 Hopcan 实机静态重力参数，不接受仿真或带摩擦回归列的结果")
     indices = fit["idx_g"]
-    # DM and RS exports both say joint1..joint6. Compare the nominal URDF
-    # parameters in pivot-independent order, never the fitted weights.
-    with np.load(BytesIO(_builtin("static-121")), allow_pickle=False) as reference:
-        ref = reference["idx_g"]
-        nominal = reference["pi_true_b"][:len(ref)][np.argsort(ref)]
-    if (indices.dtype.kind not in "iu" or indices.shape != ref.shape
-            or not np.array_equal(np.sort(indices), np.sort(ref))):
+    if indices.dtype.kind not in "iu" or indices.shape != (10,):
         raise ValueError("RS 重力基列必须完整、唯一并匹配六轴模型")
+    if step_gravity(indices):
+        # Use the SDK's nominal closed-gripper CAD for the new fit, never
+        # the calibrated inertia model passed to the runtime gravity function.
+        from ..actuator import load_cfg
+        from ..kinematics import load_robot_model
+
+        native = load_robot_model(load_cfg("rebotarm_rs.yaml")["urdf_path"])
+        closed = pin.buildReducedModel(native, [7, 8], pin.neutral(native))
+        nominal = np.concatenate([link.toDynamicParameters()[:4] for link in closed.inertias[1:]])[np.sort(indices)]
+    else:
+        with np.load(BytesIO(_builtin("static-121")), allow_pickle=False) as reference:
+            nominal = reference["pi_true_b"][:10][np.argsort(reference["idx_g"])]
     has_offset = fit["has_offset"].tolist()
     if not isinstance(has_offset, bool):
         raise ValueError("偏置标志无效")
@@ -75,7 +95,7 @@ def _validate_custom(fit):
         values = fit[key]
         if values.shape != (size,) or values.dtype.kind != "f" or not np.isfinite(values).all():
             raise ValueError(f"{key} 长度、类型或数值无效")
-    if not np.allclose(fit["pi_true_b"][:len(ref)][np.argsort(indices)], nominal, atol=1e-10, rtol=1e-7):
+    if not np.allclose(fit["pi_true_b"][:10][np.argsort(indices)], nominal, atol=1e-10, rtol=1e-7):
         raise ValueError("固定夹爪 RS 辨识模型不匹配，请检查是否误用了 DM 参数")
     if not np.array_equal(fit["offset"], fit["pi_hat"][len(indices):] if has_offset else np.zeros(6)):
         raise ValueError("静态偏置与拟合系数不一致")
