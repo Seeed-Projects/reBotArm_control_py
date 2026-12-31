@@ -200,7 +200,7 @@ def test_hopcan_accepts_repo_or_dynamic_subdirectory(tmp_path):
     subdir = tmp_path / dyn.DYNAMIC_DIR
     subdir.mkdir()
     assert dyn.dynamic_directory(tmp_path) == dyn.dynamic_directory(subdir) == subdir
-    with pytest.raises(ValueError, match="Parameter-Identification"):
+    with pytest.raises(ValueError, match="SHA-256.*Parameter-Identification.*main"):
         dyn.verify_sources(subdir)
 
 
@@ -215,8 +215,7 @@ def test_changed_plan_rejected_before_snapshot(tmp_path):
 
 @pytest.fixture
 def legacy_plan(pinned_hopcan):
-    # Read only the original data, never run the old scripts. A clone fetched
-    # from the PR normally has the parent revision even without an old checkout.
+    # A full main clone includes the legacy CSV. Never run the old scripts.
     result = subprocess.run(["git", "show", "47dd8ab91830417381ba6324a2035cef8061201d:"
                              "Dynamic-Parameter-Identification/result/generate_traj/rs_train_traj.csv"],
                             cwd=pinned_hopcan, capture_output=True)
@@ -233,7 +232,7 @@ def pinned_hopcan():
     return dyn.HOPCAN_DIR
 
 
-def test_preview_and_collector_use_same_plan_and_keep_validation(tmp_path, model, pinned_hopcan, monkeypatch):
+def test_preview_and_collector_use_same_plan_and_keep_validation(tmp_path, model, pinned_hopcan, monkeypatch, capsys):
     pytest.importorskip("scipy.signal")
     args = SimpleNamespace(hopcan_dir=pinned_hopcan, channel="fake", speed=1., fit_dynamic=None)
     previews = {}
@@ -270,6 +269,9 @@ def test_preview_and_collector_use_same_plan_and_keep_validation(tmp_path, model
 
     monkeypatch.setattr(dyn.subprocess, "run", preview)
     dyn.preview(args, model, cal.ENV)
+    message = capsys.readouterr().out
+    assert "SHA-256 校验通过" in message and str(pinned_hopcan) in message
+    assert "PR #" not in message
     records = dyn.collect_dynamic(args, tmp_path, recorded)
     assert len(records) == 2
     train = previews["train"]

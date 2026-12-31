@@ -89,18 +89,18 @@ Copy just the URDF to another SDK installation. The six-axis fixed-gripper model
 
 ### Optional two-stage identification
 
-Example 13 uses the unified [Hopcan Parameter-Identification PR #1](https://github.com/hopcan/Parameter-Identification/pull/1) at `ba86a38` for the dynamic stage. Use the pinned PR revision below. An existing checkout can be passed to `--hopcan-dir` as either the repository root or its `Dynamic-Parameter-Identification` subdirectory. Static-only identification still uses the bundled scripts. The SDK runs the verified dynamic collector with its original [RS collection gains](third_party/hopcan_static/config/rebotRS.yaml) in a temporary directory. Running Hopcan directly uses different gains.
+Example 13 uses the [Hopcan Parameter-Identification `main` branch](https://github.com/hopcan/Parameter-Identification/tree/main) for the dynamic stage. If you already have a checkout, skip the clone and pass its root or its `Dynamic-Parameter-Identification` subdirectory to `--hopcan-dir`. Static-only identification still uses the bundled scripts.
+
+The SDK checks the SHA-256 hashes of the scripts, RS model, trajectories and [local RS configuration](third_party/hopcan_static/config/rebotRS.yaml). If an upstream change affects a checked file, the dynamic stage stops before collection. Run the offline preview again after updating Hopcan. Example 13 retains its original MIT gains. Running Hopcan directly uses different gains.
 
 ```bash
 uv sync --extra identification --locked
-git clone https://github.com/hopcan/Parameter-Identification.git ~/hopcan-b601
-git -C ~/hopcan-b601 fetch origin refs/pull/1/head
-git -C ~/hopcan-b601 switch --detach ba86a38c1104d2e802e134abe576d7b15b747abb
+git clone --branch main https://github.com/hopcan/Parameter-Identification.git ~/hopcan-b601
 .venv/bin/python example/13_rs_gravity_identification.py --dynamic --dry-run
 ```
 
 Use `--dynamic` to keep the bundled 121-pose gravity fit, add `--static-params FILE` to reuse a personal fit, or use `--all` to measure both on the same arm. `--static` retains the original static-only workflow. Review the full workspace and return path before hardware use. Interactive mode asks for `DYNAMIC` before collection. Using `--all --auto-real` skips both operator prompts. Both modes automatically re-enable between training and validation. Maintain independent support, a clear workspace and emergency-stop supervision throughout.
 
-Preview and collection copy Hopcan’s five-segment training CSV (3082 points) and validation CSV (1390 points) unchanged. The pinned upstream plan already omits the fourth excitation and both transitions where the gripper housing could contact the upper arm. For recordings matching the old 3482-point plan, `--fit-dynamic` removes that motion before filtering and differentiates each retained block separately. The raw recordings remain unchanged. See `preprocessing.json` in the new session for the excluded indices and block lengths.
+Preview and collection copy Hopcan’s five-segment training CSV (3082 points) and validation CSV (1390 points) unchanged. The upstream plan already omits the fourth excitation and both transitions where the gripper housing could contact the upper arm. For recordings matching the old 3482-point plan, `--fit-dynamic` removes that motion before filtering and differentiates each retained block separately. The raw recordings remain unchanged. See `preprocessing.json` in the new session for the excluded indices and block lengths.
 
 Use `--urdf calibration/rs/ReBot_Arm_RS_identified.urdf` in examples 11 and 12. The original `--params calibration/rs` option still loads the fused NPZ. Both use the embedded static gravity fit. Example 12 also uses the fitted inertia for mass-based damping. Friction feedforward stays off. Neither the external checkout nor SciPy is required to load the result.

@@ -29,7 +29,7 @@ RebotArmEndPose
 | 项目 | 在本次集成中承担的工作 | 运行 SDK 时是否需要源码 |
 | --- | --- | --- |
 | [control_py](../reBotArm_control_py) | 对外 API、运动学、轨迹、动力学、控制回调、驱动和仿真 | 使用源码或已安装的 wheel |
-| [Hopcan](https://github.com/hopcan/Parameter-Identification/pull/1) | 外部拟合、导出和模型验证，结果通过文件传入 | 否。没有自己的文件就用标称模型 |
+| [Hopcan](https://github.com/hopcan/Parameter-Identification/tree/main) | 外部拟合、导出和模型验证，结果通过文件传入 | 否。没有自己的文件就用标称模型 |
 | [PolicyIK](https://github.com/LAN-GER/Rebot-PolicyIK/pull/1) | 参考接管、连续解、路径检查、跟随与保持方法，在独立环境比较策略效果 | 否。SDK 采用数值 IK，不加载 PPO 模型 |
 
 集成时主要核对四件事。几何坐标要一致，工具质量只计一次，重力与独立偏置不能重复叠加，报文要能表达选定的补偿。仿真共用控制器，驱动器内部响应、总线负载和实机机械特性仍要另测。
@@ -125,12 +125,10 @@ finally:
 
 ### 在 Hopcan 完成辨识
 
-[Hopcan PR #1](https://github.com/hopcan/Parameter-Identification/pull/1) 提供两种机型与本版几何配套的固定夹爪模型、记录和导出脚本。下列命令在**新目录**准备与案例 13 相同的版本。历史评测使用的提交见[验证记录](b601_validation_zh.md)。已有对应工作树可直接设置 `HOPCAN`，不必再下载。
+[Hopcan 的 `main` 分支](https://github.com/hopcan/Parameter-Identification/tree/main) 提供两种机型的固定夹爪模型、记录和导出脚本。案例 13 对所用文件执行 SHA-256 校验。历史评测使用的提交见[验证记录](b601_validation_zh.md)。已有对应工作树可直接设置 `HOPCAN`，不必再下载。
 
 ```bash
-git clone https://github.com/hopcan/Parameter-Identification.git ../hopcan-b601
-git -C ../hopcan-b601 fetch origin refs/pull/1/head
-git -C ../hopcan-b601 switch --detach ba86a38c1104d2e802e134abe576d7b15b747abb
+git clone --branch main https://github.com/hopcan/Parameter-Identification.git ../hopcan-b601
 HOPCAN="$(cd ../hopcan-b601 && pwd)"
 ```
 

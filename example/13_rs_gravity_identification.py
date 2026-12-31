@@ -402,7 +402,7 @@ def parse_args():
     parser.add_argument("--resume", type=Path, metavar="DIR", help="续采静态会话，可与 --all 合用")
     parser.add_argument("--static-params", type=Path, help="为动态阶段指定本机静力学 NPZ")
     parser.add_argument("--hopcan-dir", type=Path, default=dynamic.HOPCAN_DIR,
-                        help="Hopcan Parameter-Identification 根目录或其动力学子目录")
+                        help="Hopcan Parameter-Identification（main）根目录或其动力学子目录")
     parser.add_argument("--speed", type=float, default=.5, help="动态轨迹倍速，默认 0.5，最大 1")
     parser.add_argument("--channel", default="can0")
     parser.add_argument("--output", type=Path, help="指定 .urdf 只导出单文件，指定 .npz 或默认时同时保留 NPZ")

@@ -20,7 +20,6 @@ DYNAMIC_DIR = "Dynamic-Parameter-Identification"
 HOPCAN_DIR = Path.home() / "hopcan-b601" / DYNAMIC_DIR
 COLLECTOR_CONFIG = Path(__file__).resolve().parents[1] / "third_party/hopcan_static/config/rebotRS.yaml"
 CONFIG_SHA256 = "b84b5d01ddcdd0f041b0629b39c0e8e91b50cbcea81a0f89e34b8e7dc45fbb1f"
-REVISION = "ba86a38c1104d2e802e134abe576d7b15b747abb"
 # Pin the executable sources, robot configuration and exact excitation paths.
 FILES = {
     "src/export_identified_urdf.py": "9a6d7b450edae2171221dd85f3e6853e6a8671951cceb4d915a4ec1f2c66d3fe",
@@ -61,8 +60,8 @@ def verify_sources(source, *, collector_dir=None):
         path = source / name
         raw = path.read_bytes() if path.is_file() else b""
         if sha256(raw).hexdigest() != expected:
-            raise ValueError(f"缺少或不匹配 {path}，请用 --hopcan-dir 指向 hopcan/Parameter-Identification "
-                             f"PR #1 的 {REVISION}，参见 README_zh.md 示例 13")
+            raise ValueError(f"文件缺失或 SHA-256 校验失败 · {path}。请核对 hopcan/Parameter-Identification "
+                             "的 main 分支和 --hopcan-dir 路径，参见 README_zh.md 示例 13。")
         if collector_dir is not None and name in ("src/collect_hardware_dynamic.py", "src/rebotArm_handle.py"):
             (collector_dir / name).write_bytes(raw)
 
@@ -85,7 +84,7 @@ def preview(args, model, env):
     print("轨迹预览只核对指令，实机跟踪偏差可能改变部件间隙。", flush=True)
     with TemporaryDirectory(prefix="rs-preview-") as tmp:
         verify_sources(args.hopcan_dir, collector_dir=Path(tmp))
-        print(f"Hopcan PR #1 · {REVISION[:7]} · 使用案例 13 原有 RS 采集增益", flush=True)
+        print(f"Hopcan · {args.hopcan_dir} · SHA-256 校验通过 · 使用案例 13 原有 RS 采集增益", flush=True)
         for split in SPLITS:
             trajectory = Path(tmp) / f"rs_{split}_traj.csv"
             plan = write_plan(args.hopcan_dir, split, trajectory)
