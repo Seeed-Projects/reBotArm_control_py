@@ -9,26 +9,27 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from example.rs_training_plan import FOLD_PAIRS, fit_inputs, inspect_fold, write_plan
+from example.rs_training_plan import FOLD_PAIRS, PLAN_DIGESTS, fit_inputs, inspect_fold, write_plan
 from example.rs_urdf_export import publish
 from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, load_fused_rs_model
 from reBotArm_control_py.dynamics.static_rs import (
     STATIC_RS_FITS, load_custom_rs_gravity, read_rs_fit,
 )
 
-HOPCAN_DIR = Path.home() / "Dynamic-Parameter-Identification"
-REVISION = "07385b57ef650f918ce0e9456b5bb5972af559ad"
+DYNAMIC_DIR = "Dynamic-Parameter-Identification"
+HOPCAN_DIR = Path.home() / "hopcan-b601" / DYNAMIC_DIR
+COLLECTOR_CONFIG = Path(__file__).resolve().parents[1] / "third_party/hopcan_static/config/rebotRS.yaml"
+CONFIG_SHA256 = "b84b5d01ddcdd0f041b0629b39c0e8e91b50cbcea81a0f89e34b8e7dc45fbb1f"
+REVISION = "ba86a38c1104d2e802e134abe576d7b15b747abb"
 # Pin the executable sources, robot configuration and exact excitation paths.
 FILES = {
     "src/export_identified_urdf.py": "9a6d7b450edae2171221dd85f3e6853e6a8671951cceb4d915a4ec1f2c66d3fe",
-    "src/collect_hardware_dynamic.py": "1ab69a2633b8669c11ae3f85765f24cba6a3f5a8a66dc10dc3c9132d864e82ed",
+    "src/collect_hardware_dynamic.py": "b309c92d630b20232f6a173e94c0760524b540c8fbbb6cc46fabd006353ac6a6",
     "src/identify_dynamics.py": "66d80ca9b986543f85c5c1c14f05dd2e6bc3e8df329d8d54b4cd8a56b616a977",
     "src/rebotArm_handle.py": "351c675f4a5f7972215cb613effee0b05b2c90ed0d5f7c98b0667d583f95342a",
-    "config/rebotRS.yaml": "b84b5d01ddcdd0f041b0629b39c0e8e91b50cbcea81a0f89e34b8e7dc45fbb1f",
     "reBot-B601-RS_fixend/urdf/ReBot_Arm_RS_sim.urdf":
-        "4bb396cd306d48d31f7bf3be0af910e2addc515056c5c2f2ed78ee351839e621",
-    "result/generate_traj/rs_train_traj.csv": "217d4e330ceb33dbb9397ce67efceb9368a7904ebea42555e908fc572643dd4e",
-    "result/generate_traj/rs_val_traj.csv": "4e63380fc037726d9942285ec613b5eda9da90ec689ece3080261b81f7a6a5d4",
+        "aa8956b07cabd7755e4fd02c26baa0345ad073012c1c76068bc4893ae3a91563",
+    **{f"result/generate_traj/rs_{split}_traj.csv": digest for split, digest in PLAN_DIGESTS.items()},
 }
 SPLITS = ("train", "val")
 
@@ -41,11 +42,29 @@ class BatchRestCheckFailed(RestCheckFailed):
     """A collector exited successfully, but its subsequent rest check failed."""
 
 
-def verify_sources(source):
+def dynamic_directory(path):
+    root = path.expanduser().resolve()
+    return root / DYNAMIC_DIR if (root / DYNAMIC_DIR).is_dir() else root
+
+
+def verify_sources(source, *, collector_dir=None):
+    # Hopcan resolves config relative to rebotArm_handle.py. Isolate the two
+    # verified scripts with the same MIT gains used by the original example.
+    config = COLLECTOR_CONFIG.read_bytes()
+    if sha256(config).hexdigest() != CONFIG_SHA256:
+        raise ValueError("案例 13 的 RS 采集配置校验失败")
+    if collector_dir is not None:
+        (collector_dir / "config").mkdir()
+        (collector_dir / "src").mkdir()
+        (collector_dir / "config/rebotRS.yaml").write_bytes(config)
     for name, expected in FILES.items():
         path = source / name
-        if not path.is_file() or sha256(path.read_bytes()).hexdigest() != expected:
-            raise ValueError(f"缺少或不匹配 {path}，请用 --hopcan-dir 指向 Hopcan 动力学仓库 {REVISION}")
+        raw = path.read_bytes() if path.is_file() else b""
+        if sha256(raw).hexdigest() != expected:
+            raise ValueError(f"缺少或不匹配 {path}，请用 --hopcan-dir 指向 hopcan/Parameter-Identification "
+                             f"PR #1 的 {REVISION}，参见 README_zh.md 示例 13")
+        if collector_dir is not None and name in ("src/collect_hardware_dynamic.py", "src/rebotArm_handle.py"):
+            (collector_dir / name).write_bytes(raw)
 
 
 def collector(args, split, output, trajectory):
@@ -55,16 +74,18 @@ def collector(args, split, output, trajectory):
 
 
 def preview(args, model, env):
-    verify_sources(args.hopcan_dir)
     try:
         import scipy.signal  # noqa: F401
         from motorbridge import RID_KP_ASR, RID_KI_ASR, RID_KP_APR, RID_KI_APR  # noqa: F401
     except ImportError as exc:
         raise ValueError(f"动态辨识依赖缺失，请运行 uv sync --extra identification · {exc}") from exc
     if args.fit_dynamic:
+        verify_sources(args.hopcan_dir)
         return
     print("轨迹预览只核对指令，实机跟踪偏差可能改变部件间隙。", flush=True)
     with TemporaryDirectory(prefix="rs-preview-") as tmp:
+        verify_sources(args.hopcan_dir, collector_dir=Path(tmp))
+        print(f"Hopcan PR #1 · {REVISION[:7]} · 使用案例 13 原有 RS 采集增益", flush=True)
         for split in SPLITS:
             trajectory = Path(tmp) / f"rs_{split}_traj.csv"
             plan = write_plan(args.hopcan_dir, split, trajectory)
@@ -80,7 +101,7 @@ def preview(args, model, env):
                 print(f"{split} · 动态指令及插值抽检未发现模型碰撞。历史重叠的 {len(FOLD_PAIRS)} 对网格"
                       f"在指令点的最小间距 {distance*1000.:.1f} mm，仅指夹爪座与连杆。", flush=True)
             subprocess.run(collector(args, split, Path(tmp) / f"{split}.csv", trajectory) + ["--dry-run"],
-                           cwd=args.hopcan_dir, env=env, check=True)
+                           cwd=tmp, env=env, check=True)
 
 
 def check_records(path, split, expected=None):
@@ -163,7 +184,9 @@ def collect_dynamic(args, folder, run_motion, *, recheck=None):
         else:
             rest_error = None
             try:
-                run_motion(args.channel, batch, collector(args, split, output, trajectory), args.hopcan_dir)
+                with TemporaryDirectory(prefix="rs-collector-") as tmp:
+                    verify_sources(args.hopcan_dir, collector_dir=Path(tmp))
+                    run_motion(args.channel, batch, collector(args, split, output, trajectory), Path(tmp))
             except BatchRestCheckFailed as exc:
                 if not automatic:
                     raise

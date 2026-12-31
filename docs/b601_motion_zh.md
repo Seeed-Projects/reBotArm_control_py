@@ -125,12 +125,12 @@ finally:
 
 ### 在 Hopcan 完成辨识
 
-[Hopcan PR #1](https://github.com/hopcan/Parameter-Identification/pull/1) 提供两种机型与本版几何配套的固定夹爪模型、记录和导出脚本。下列命令在**新目录**复现验证使用的版本。已有对应工作树可直接设置 `HOPCAN`，不必再下载。
+[Hopcan PR #1](https://github.com/hopcan/Parameter-Identification/pull/1) 提供两种机型与本版几何配套的固定夹爪模型、记录和导出脚本。下列命令在**新目录**准备与案例 13 相同的版本。历史评测使用的提交见[验证记录](b601_validation_zh.md)。已有对应工作树可直接设置 `HOPCAN`，不必再下载。
 
 ```bash
 git clone https://github.com/hopcan/Parameter-Identification.git ../hopcan-b601
 git -C ../hopcan-b601 fetch origin refs/pull/1/head
-git -C ../hopcan-b601 switch --detach 648c71e4a066dc96ad6fb513806c26c158311597
+git -C ../hopcan-b601 switch --detach ba86a38c1104d2e802e134abe576d7b15b747abb
 HOPCAN="$(cd ../hopcan-b601 && pwd)"
 ```
 

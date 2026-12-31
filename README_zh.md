@@ -256,15 +256,18 @@ cd ~/reBotArm_control_py
 
 ### 动态阶段准备
 
-静态流程和案例 11、12 读取融合参数不需要额外仓库。动态阶段调用 [Hopcan 动力学原脚本](https://github.com/hopcan/Dynamic-Parameter-Identification/tree/07385b57ef650f918ce0e9456b5bb5972af559ad)。首次使用动态阶段时安装可选依赖并准备指定版本的原仓库。若已有对应版本，可跳过克隆，目录不同时加 `--hopcan-dir /path/to/Dynamic-Parameter-Identification`。程序校验脚本、配置、模型和轨迹文件的哈希值。
+静态辨识沿用内置脚本，案例 11、12 读取融合参数也无需额外仓库。动态阶段使用 [Hopcan 统一仓库 PR #1](https://github.com/hopcan/Parameter-Identification/pull/1) 的 `ba86a38`。该版本包含修正后的 RS 模型和五段训练轨迹。请按下方命令取指定提交。若已有该版本，可跳过克隆，`--hopcan-dir` 接受仓库根目录或其中的 `Dynamic-Parameter-Identification` 子目录。
 
-**RS 动态训练已去掉原第 4 段。** 实机反馈显示，折叠时夹爪座可能碰到第二连杆。案例 13 的 [本地训练计划](example/rs_training_plan.py) 移除了原轨迹 33–46 秒之间的激励及其进出过渡。第 3 段结束后沿原过渡反向回到第 2 段中心，再以五次多项式衔接第 5 段。保留 5 段激励、原采样间隔和独立验证轨迹。直接运行上游采集器仍会使用含有风险动作的原计划。
+**案例 13 保留原采集增益。** 程序校验脚本、模型、轨迹和[本地 RS 配置](third_party/hopcan_static/config/rebotRS.yaml)的摘要，在临时目录内用这份配置运行 Hopcan 动态采集器，不改动外部仓库。直接运行上游脚本会使用不同的 MIT 增益。
+
+预览与采集均原样复制 Hopcan 的训练和验证 CSV。上游已移除原第 4 段折叠动作及进出过渡，避免夹爪座接近第二连杆。第 3 段结束后沿原过渡反向回到第 2 段中心，再以五次多项式衔接第 5 段。案例 13 仅在[离线处理旧记录](example/rs_training_plan.py)时排除该段。
 
 ```bash
 cd ~/reBotArm_control_py
 uv sync --extra identification --locked
-git clone https://github.com/hopcan/Dynamic-Parameter-Identification.git ~/Dynamic-Parameter-Identification
-git -C ~/Dynamic-Parameter-Identification checkout --detach 07385b57ef650f918ce0e9456b5bb5972af559ad
+git clone https://github.com/hopcan/Parameter-Identification.git ~/hopcan-b601
+git -C ~/hopcan-b601 fetch origin refs/pull/1/head
+git -C ~/hopcan-b601 switch --detach ba86a38c1104d2e802e134abe576d7b15b747abb
 .venv/bin/python example/13_rs_gravity_identification.py --dynamic --dry-run
 ```
 

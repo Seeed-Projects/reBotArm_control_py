@@ -81,7 +81,7 @@ def test_dynamic_confirmation_and_interruption_do_not_advance(tmp_path, monkeypa
     args = SimpleNamespace(hopcan_dir=tmp_path, channel="fake", speed=.5)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", Mock(side_effect=["START", "DYNAMIC"]))
-    monkeypatch.setattr(dyn, "verify_sources", lambda _: None)
+    monkeypatch.setattr(dyn, "verify_sources", lambda *a, **kw: None)
     monkeypatch.setattr(dyn, "write_plan", Mock(return_value=np.zeros((301, 7))))
     def interrupted(channel, batch, cmd, cwd):
         (batch / "collector.log").write_text("收到 Ctrl+C\n[采集完成]\nfinish\n")
@@ -99,7 +99,7 @@ def test_auto_resume_gripper_failure_keeps_train_and_checks_before_validation(tm
     args = SimpleNamespace(hopcan_dir=tmp_path, channel="fake", speed=1., auto_real=True)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _: pytest.fail("unexpected confirmation"))
-    monkeypatch.setattr(dyn, "verify_sources", lambda _: None)
+    monkeypatch.setattr(dyn, "verify_sources", lambda *a, **kw: None)
     order = []
     plan = np.zeros((301, 7))
     plan[:, 0] = np.arange(len(plan)) * .02
@@ -158,7 +158,7 @@ def test_one_command_auto_all_stops_at_export_and_never_prompts(tmp_path, monkey
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _: pytest.fail("unexpected confirmation"))
     monkeypatch.setattr(dyn, "preview", Mock())
-    monkeypatch.setattr(dyn, "verify_sources", lambda _: None)
+    monkeypatch.setattr(dyn, "verify_sources", lambda *a, **kw: None)
     monkeypatch.setattr(cal.subprocess, "Popen", lambda *a, **kw: pytest.fail("child process"))
     calls = []
 
@@ -196,23 +196,33 @@ def test_one_command_auto_all_stops_at_export_and_never_prompts(tmp_path, monkey
     assert calls == ["static", "train", "val", "export"]
 
 
-def test_training_excludes_whole_fold_and_keeps_stationary_knots():
-    # Each sample has a unique label, except the coincident start and end
-    # of excitation 3. An accidental jump across the gap must be detectable.
-    t = np.arange(3482) * .02
-    q = np.tile(t[:, None], (1, 6))
-    q[1650] = q[1250]
-    q[1651:2300] = -99
-    plan = route.training_plan(np.column_stack((t, q)))
-    assert plan.shape == (3082, 7)
-    np.testing.assert_array_equal(plan[:, 0], t[:3082])
-    np.testing.assert_array_equal(plan[:1651, 1:], q[:1651])
-    np.testing.assert_array_equal(plan[1650:1776, 1:], q[1125:1251][::-1])
-    np.testing.assert_array_equal(plan[1900:, 1:], q[2300:])
-    assert np.all(plan[:, 1:] >= 0)
-    u = np.linspace(0., 1., 126)[:, None]
-    expected = q[1125] + (10*u**3 - 15*u**4 + 6*u**5) * (q[2300] - q[1125])
-    np.testing.assert_allclose(plan[1775:1901, 1:], expected, atol=1e-10)
+def test_hopcan_accepts_repo_or_dynamic_subdirectory(tmp_path):
+    subdir = tmp_path / dyn.DYNAMIC_DIR
+    subdir.mkdir()
+    assert dyn.dynamic_directory(tmp_path) == dyn.dynamic_directory(subdir) == subdir
+    with pytest.raises(ValueError, match="Parameter-Identification"):
+        dyn.verify_sources(subdir)
+
+
+def test_changed_plan_rejected_before_snapshot(tmp_path):
+    folder = tmp_path / "result/generate_traj"
+    folder.mkdir(parents=True)
+    (folder / "rs_train_traj.csv").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="轨迹校验失败"):
+        route.write_plan(tmp_path, "train", tmp_path / "snapshot.csv")
+    assert not (tmp_path / "snapshot.csv").exists()
+
+
+@pytest.fixture
+def legacy_plan(pinned_hopcan):
+    # Read only the original data, never run the old scripts. A clone fetched
+    # from the PR normally has the parent revision even without an old checkout.
+    result = subprocess.run(["git", "show", "47dd8ab91830417381ba6324a2035cef8061201d:"
+                             "Dynamic-Parameter-Identification/result/generate_traj/rs_train_traj.csv"],
+                            cwd=pinned_hopcan, capture_output=True)
+    if result.returncode:
+        pytest.skip("Hopcan pre-PR data unavailable in this checkout")
+    return np.loadtxt(result.stdout.splitlines(), delimiter=",", skiprows=1)
 
 
 @pytest.fixture
@@ -237,12 +247,19 @@ def test_preview_and_collector_use_same_plan_and_keep_validation(tmp_path, model
         assert cmd[cmd.index("--speed") + 1] == "1.0"
         return split, np.loadtxt(path, delimiter=",", skiprows=1)
 
+    def check_workspace(directory):
+        assert (directory / "config/rebotRS.yaml").read_bytes() == dyn.COLLECTOR_CONFIG.read_bytes()
+        for name in ("src/rebotArm_handle.py", "src/collect_hardware_dynamic.py"):
+            assert (directory / name).read_bytes() == (pinned_hopcan / name).read_bytes()
+
     def preview(cmd, **kwargs):
+        check_workspace(Path(kwargs["cwd"]))
         assert "--dry-run" in cmd
         split, plan = read_command(cmd)
         previews[split] = plan
 
     def recorded(channel, batch, cmd, source):
+        check_workspace(source)
         assert channel == "fake" and "--dry-run" not in cmd
         split, plan = read_command(cmd)
         np.testing.assert_array_equal(plan, previews[split])
@@ -259,16 +276,17 @@ def test_preview_and_collector_use_same_plan_and_keep_validation(tmp_path, model
     assert train.shape == (3082, 7)
     assert train[-1, 0] == 61.62
     np.testing.assert_array_equal(train[[0, -1], 1:], 0)
-    old = route.original(pinned_hopcan, "train")
-    assert np.abs(np.diff(train[:, 1:], axis=0)).max() <= np.abs(np.diff(old[:, 1:], axis=0)).max()
-    np.testing.assert_array_equal(previews["val"], route.original(pinned_hopcan, "val"))
+    assert np.abs(np.diff(train[:, 1:], axis=0)).max() < .04
+    for split in dyn.SPLITS:
+        name = f"rs_{split}_traj.csv"
+        assert (tmp_path / split / name).read_bytes() == (pinned_hopcan / "result/generate_traj" / name).read_bytes()
     inputs, flags = route.fit_inputs(pinned_hopcan, records, tmp_path)
     assert inputs == records and "diff" in flags
 
 
-def test_different_recording_of_same_length_is_not_trimmed_by_index(tmp_path, pinned_hopcan):
+def test_different_recording_of_same_length_is_not_trimmed_by_index(tmp_path, pinned_hopcan, legacy_plan):
     records = [tmp_path / "train.npz", tmp_path / "val.npz"]
-    q = route.original(pinned_hopcan, "train")[:, 1:]
+    q = legacy_plan[:, 1:]
     q[1800, 0] += .1
     np.savez(records[0], q_des=q)
     inputs, flags = route.fit_inputs(pinned_hopcan, records, tmp_path)
@@ -293,9 +311,9 @@ def test_replacement_transition_mesh_and_reach(tmp_path, pinned_hopcan):
         assert .12 <= xyz[2] <= .78
 
 
-def test_fold_report_includes_both_links_and_rejects_recorded_contact(tmp_path, pinned_hopcan):
+def test_fold_report_includes_both_links_and_rejects_recorded_contact(tmp_path, pinned_hopcan, legacy_plan):
     urdf = cal.load_cfg("rebotarm_rs.yaml")["urdf_path"]
-    old = route.original(pinned_hopcan, "train")
+    old = legacy_plan
     plan = route.write_plan(pinned_hopcan, "train", tmp_path / "train.csv")
     # The old commands themselves passed the contact test despite the
     # extremely small gap. Compare the same mesh pairs across the change.
@@ -311,11 +329,11 @@ def test_fold_report_includes_both_links_and_rejects_recorded_contact(tmp_path, 
 
 
 @pytest.mark.parametrize("speed", [.5, 1.])
-def test_legacy_fit_removes_contact_before_filtering(tmp_path, pinned_hopcan, speed):
+def test_legacy_fit_removes_contact_before_filtering(tmp_path, pinned_hopcan, legacy_plan, speed):
     pytest.importorskip("scipy.signal")
     records = []
     for split in dyn.SPLITS:
-        plan = route.original(pinned_hopcan, split)
+        plan = legacy_plan if split == "train" else route.write_plan(pinned_hopcan, split, tmp_path / "val.csv")
         q = plan[:, 1:]
         pos = np.zeros_like(q)
         tau = np.zeros_like(q)
@@ -414,3 +432,28 @@ def test_hopcan_offline_roundtrip_when_installed(tmp_path, model):
             mass = pin.crba(fused, fused.createData(), q)
             assert np.linalg.eigvalsh(mass).min() > 0
             np.testing.assert_array_equal(pin.crba(restored, data, q), mass)
+
+
+def test_unified_hopcan_reference_exports(tmp_path, model, pinned_hopcan):
+    """The current example's QR pivots and official frames differ from static-121."""
+    import xml.etree.ElementTree as ET
+
+    data = pinned_hopcan / "result"
+    static = data / "static_id/id_rs/real/rs_static_robust_wls.npz"
+    fused = data / "ident_rs_real" / FUSED_NAME
+    if not static.is_file() or not fused.is_file():
+        pytest.skip("Upstream RS reference parameters unavailable")
+    native = cal.load_robot_model(cal.load_cfg("rebotarm_rs.yaml")["urdf_path"])
+    nominal = pin.buildModelFromUrdf(str(pinned_hopcan / "reBot-B601-RS_fixend/urdf/ReBot_Arm_RS_sim.urdf"))
+    q = np.array([.2, .9, 1.3, -.2, .5, -.8])
+    with np.load(static) as fit:
+        idx = fit["idx_g"]
+        reg = pin.computeJointTorqueRegressor(nominal, nominal.createData(), q, np.zeros(6), np.zeros(6))
+        expected = reg[:, 10 * (idx // 4) + idx % 4] @ fit["pi_hat"][:10] + fit["offset"]
+    for source in (static, fused):
+        target = tmp_path / source.with_suffix(".urdf").name
+        cal.publish(model, source, target, cal.ENV, hopcan=pinned_hopcan if source == fused else None)
+        origin = ET.parse(target).find("joint[@name='joint1']/origin")
+        np.testing.assert_allclose(np.fromstring(origin.get("xyz"), sep=" "), [0, 0, .075])
+        _, gravity, _, _ = load_rs_urdf(native, target)
+        np.testing.assert_allclose(gravity(q), expected, atol=1e-12, rtol=0)

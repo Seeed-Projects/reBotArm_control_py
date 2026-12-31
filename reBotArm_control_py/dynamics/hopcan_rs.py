@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pinocchio as pin
 
-from .static_rs import bind_rs_gravity, read_rs_fit
+from .static_rs import bind_rs_gravity, read_rs_fit, step_gravity
 from .legacy_rs import regression_model
 
 FUSED_NAME = "rs_real_identified_params.npz"
@@ -31,8 +31,7 @@ def load_fused_rs_model(model, path):
 def embedded_gravity(fit):
     """Validate the gravity component shared by Hopcan and extended URDF files."""
     idx = _numeric(fit, "static_idx_g", 10, "iu")
-    if not np.array_equal(np.sort(idx), [5, 6, 9, 10, 13, 14, 17, 18, 21, 22]):
-        raise ValueError("融合参数中的 RS 重力回归列不匹配")
+    step_gravity(idx)
     offset = _numeric(fit, "static_offset", 6)
     flag = fit["static_has_offset"].tolist()
     if not isinstance(flag, bool) or (not flag and np.any(offset)):
@@ -42,6 +41,11 @@ def embedded_gravity(fit):
 
 
 def bind_fused_rs_model(model, fit):
+    return bind_fused_rs_export(model, fit)[:2]
+
+
+def bind_fused_rs_export(model, fit):
+    """Return the calibrated model, gravity function and dynamic frame revision."""
     try:
         if (fit["model"].tolist() != "rs" or fit["mode"].tolist() != "real"
                 or fit["two_stage"].tolist() is not True
@@ -72,8 +76,7 @@ def bind_fused_rs_model(model, fit):
             raise ValueError(f"J{j} 惯量不满足物理约束")
         model.inertias[j] = inertia
 
-    # Check the physically consistent realization against the independent
-    # base-parameter representation in the export, in our own joint frames.
+    # Check the dynamic basis independently of the locked static fit.
     def matches(frames):
         data = frames.createData()
         rng = np.random.default_rng(121)
@@ -85,8 +88,7 @@ def bind_fused_rs_model(model, fit):
                 return False
         return True
 
-    # Example 13 pins a historical Hopcan checkout. Its column reduction
-    # must match in that original basis, with the same residual tolerance.
-    if not matches(model) and not matches(regression_model(model)):
+    current = matches(model)
+    if not current and (step_gravity(fit["static_idx_g"]) or not matches(regression_model(model))):
         raise ValueError("动力学基参数与物理惯量或 RS 关节模型不匹配")
-    return model, bind_rs_gravity(model, static)
+    return model, bind_rs_gravity(model, static), current
