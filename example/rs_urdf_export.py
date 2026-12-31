@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pinocchio as pin
 
+from example.rs_hopcan import REVISION, STATIC_DIR, fixed_template
 from reBotArm_control_py.actuator import load_cfg
 from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, bind_fused_rs_export
 from reBotArm_control_py.dynamics.rs_urdf import LOCAL_RS_URDF, TEMPLATE, encode_rs_urdf, load_rs_urdf
@@ -36,9 +37,12 @@ def publish(model, source, output, env, *, hopcan=None, expected_digest=None):
         standard = TEMPLATE
         if hopcan is not None:
             reference, gravity, current = bind_fused_rs_export(model, fit)
-            # Both SDK templates are mesh-free. Use the same joint frames
-            # as the dynamic regressor, including for older archived fits.
-            template = TEMPLATE.with_name("rebot_rs_step.urdf") if current else TEMPLATE
+            # Hopcan anchors unobservable parameters to the input CAD inertia.
+            # Matching joint frames alone would still reuse an old calibration.
+            template = TEMPLATE
+            if current:
+                template = folder / "fixed.urdf"
+                template.write_text(fixed_template(hopcan), encoding="utf-8")
             # The upstream script enables pickle. Pass a fresh numeric archive
             # containing only the fields it consumes, never a user archive.
             fields = ("two_stage", "base_cols", "beta_inertial", "static_idx_g", "static_pi_g", "fv", "fc")
@@ -50,11 +54,19 @@ def publish(model, source, output, env, *, hopcan=None, expected_digest=None):
         else:
             reference = model
             gravity, verified = load_custom_rs_gravity(model, source)
-            if step_gravity(fit["idx_g"]):
-                standard = TEMPLATE.with_name("rebot_rs_step.urdf")
+            current = step_gravity(fit["idx_g"], fit)
+            if current:
+                standard = folder / "fixed.urdf"
+                standard.write_text(fixed_template(STATIC_DIR), encoding="utf-8")
+                reference = pin.buildModelFromUrdf(str(standard))
             if verified != digest:
                 raise ValueError("静态参数在校验后发生变化")
-        xml = encode_rs_urdf(standard, model, fit, fused=hopcan is not None)
+        notice = None
+        if current:
+            notice = (f"RS fixed-gripper template from hopcan/Parameter-Identification @ {REVISION}.\n"
+                      "Based on Seeed-Projects/reBot-DevArm, RS, CERN-OHL-W-2.0.\n"
+                      + (STATIC_DIR / "LICENSE").read_text(encoding="utf-8"))
+        xml = encode_rs_urdf(standard, reference, fit, fused=hopcan is not None, source_notice=notice)
         check = folder / "roundtrip.urdf"
         check.write_bytes(xml)
         native = load_robot_model(load_cfg("rebotarm_rs.yaml")["urdf_path"])

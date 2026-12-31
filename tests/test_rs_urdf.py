@@ -46,7 +46,7 @@ def test_portable_static_urdf(tmp_path, native, monkeypatch, variant):
     np.testing.assert_array_equal(restored.lowerPositionLimit, native.lowerPositionLimit[:6])
     poses = {int(r["pose_id"]): np.array([float(r[f"q_{j}"]) for j in cal.JOINTS])
              for rows in cal.read_routes().values() for r in rows if r["pose_id"] != "0"}
-    assert len(poses) == 121
+    assert set(poses) == cal.TARGETS
     d1, d2 = restored.createData(), model.createData()
     for q in poses.values():
         np.testing.assert_array_equal(gravity(q), reference(q))
