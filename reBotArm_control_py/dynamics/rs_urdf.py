@@ -1,4 +1,4 @@
-"""Single-file, fixed-gripper B601-RS calibration for examples 11–13.
+"""Single-file, fixed-gripper B601-RS calibration for examples 11–15.
 
 The standard URDF is usable by rigid-body tools. Its inertial tags alone
 cannot represent an independent gravity fit, constant bias and rotor terms.
@@ -8,18 +8,20 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 import numpy as np
-import pinocchio as pin
+
+from .._resources import ASSETS
 
 from .hopcan_rs import bind_fused_rs_model, embedded_gravity
 from .identified_rs import DEFAULT_RS_IDENTIFICATION, bind_identified_rs_model
 from .static_rs import bind_rs_gravity
+from .legacy_rs import calibrated_model
 
 TAG = "rebot_identification"
 JOINTS = " ".join(f"joint{i}" for i in range(1, 7))
 STATIC = {"static_idx_g": 10, "static_pi_g": 10, "static_offset": 6}
 DYNAMIC = {"base_cols": 36, "beta_inertial": 36, "pi_phys": 60, "fv": 6, "fc": 6}
 TEMPLATE = DEFAULT_RS_IDENTIFICATION.with_name("rebot_rs.urdf")
-LOCAL_RS_URDF = Path(__file__).resolve().parents[2] / "calibration/rs/default.urdf"
+LOCAL_RS_URDF = ASSETS / "calibration/rs/default.urdf"
 
 
 def _checksum(root):
@@ -76,6 +78,11 @@ def load_rs_urdf(control_model, path):
         raise ValueError(f"找不到 RS 扩展 URDF：{path}")
     with path.open("rb") as stream:
         raw = stream.read(1024 * 1024 + 1)
+    return decode_rs_urdf(control_model, raw)[:4]
+
+
+def decode_rs_urdf(control_model, raw):
+    """Also expose the checked fields to the motion controller from the same bytes."""
     try:
         xml = raw.decode("utf-8")
         if len(raw) > 1024 * 1024 or "<!DOCTYPE" in xml or "<!ENTITY" in xml:
@@ -95,7 +102,7 @@ def load_rs_urdf(control_model, path):
             raise ValueError("RS 扩展 URDF 参数缺失或重复")
         fit = {key: _vector(key, ext.findtext(key), count) for key, count in fields.items()}
         fit["static_has_offset"] = np.array(ext.get("static_has_offset") == "true")
-        source = pin.buildModelFromXML(xml)
+        source = calibrated_model(xml)
         model = bind_identified_rs_model(control_model, source, np.zeros(6) if fused else fit["armature"])
         if fused:
             fit.update(model=np.array("rs"), mode=np.array("real"), two_stage=np.array(True),
@@ -103,6 +110,6 @@ def load_rs_urdf(control_model, path):
             model, gravity = bind_fused_rs_model(model, fit)
         else:
             gravity = bind_rs_gravity(model, embedded_gravity(fit))
-        return model, gravity, ext.get("kind"), sha256(raw).hexdigest()
+        return model, gravity, ext.get("kind"), sha256(raw).hexdigest(), fit
     except (ET.ParseError, OverflowError, np.linalg.LinAlgError) as exc:
         raise ValueError(f"无法读取 RS 扩展 URDF：{exc}") from exc

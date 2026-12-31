@@ -14,7 +14,7 @@ from typing import Optional
 import numpy as np
 import pinocchio as pin
 
-from .forward_kinematics import compute_fk
+from .forward_kinematics import compute_fk as compute_fk
 
 
 # ─── 参数与结果数据结构 ────────────────────────────────────────────────────────
@@ -170,6 +170,8 @@ def solve_ik(
     controlled_joints: int | None = None,
     *,
     position_only: bool = False,
+    checkpoint=None,
+    max_step: float | None = None,
 ) -> IKResult:
     """阻尼最小二乘 CLIK 求解器。
 
@@ -190,20 +192,35 @@ def solve_ik(
                           但 q_init 只需提供受控关节数，返回值也只截取受控部分。
                           这使得调用方无需感知 URDF 中被动关节的存在。
         position_only:     为 True 时只约束末端位置，不约束姿态。
+        checkpoint:        可选的计算让步回调，供并发伺服使用。
+        max_step:          单次数值迭代的最大关节增量，默认沿用原求解方式。
 
     返回:
         IKResult，其中 q 为求解得到的关节角（维度与 q_init 一致）。
     """
     if params is None:
         params = IKParams()
+    if max_step is not None and (not np.isfinite(max_step) or max_step <= 0):
+        raise ValueError("Expected a positive IK step limit")
 
     nq = model.nq
     n_ctrl = controlled_joints if controlled_joints is not None else nq
+
+    if (not isinstance(n_ctrl, (int, np.integer)) or not 0 < n_ctrl <= nq
+            or not 0 <= end_frame_id < model.nframes):
+        raise ValueError("Invalid arm joint count or TCP frame")
+    if (not np.isfinite(q_init).all() or not np.isfinite(target.homogeneous).all()
+            or not np.allclose(target.rotation.T @ target.rotation, np.eye(3), atol=1e-8, rtol=0.)
+            or np.linalg.det(target.rotation) < 0):
+        raise ValueError("Expected a finite seed and a valid SE(3) target")
+    passive = [i for joint in model.joints[1:] if joint.idx_q >= n_ctrl
+               for i in range(joint.idx_v, joint.idx_v + joint.nv)]
 
     # 补齐 q_init 到 model.nq
     q = np.zeros(nq)
     n_provided = min(q_init.shape[0], n_ctrl)
     q[:n_provided] = q_init[:n_provided]
+    q = _clamp_config(model, q)
     prev_err, err = _compute_error(
         model, data, end_frame_id, q, target, position_only,
     )
@@ -213,10 +230,13 @@ def solve_ik(
         return IKResult(q=q[:n_ctrl], success=True, error=prev_err, iterations=0)
 
     for iteration in range(params.max_iter):
+        if checkpoint is not None:
+            checkpoint()
 
         # LOCAL 系体雅可比
         pin.computeJointJacobians(model, data, q)
-        J = pin.getFrameJacobian(model, data, end_frame_id, pin.LOCAL)
+        J = pin.getFrameJacobian(model, data, end_frame_id, pin.LOCAL).copy()
+        J[:, passive] = 0.
         if position_only:
             J = J[:3, :]
 
@@ -228,6 +248,10 @@ def solve_ik(
             model, q, J, err, lam, params.step_size,
         )
 
+        # Stay on the local branch when a singular Jacobian amplifies a
+        # small task error. A backtracking step can always shorten this bound.
+        if max_step is not None:
+            dq /= max(1., np.max(np.abs(dq)) / max_step)
         if float(np.linalg.norm(dq)) < 1e-12:
             return IKResult(
                 q=q[:n_ctrl], success=False, error=prev_err,

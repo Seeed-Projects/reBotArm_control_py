@@ -6,6 +6,7 @@ import numpy as np
 import pinocchio as pin
 
 from .static_rs import bind_rs_gravity, read_rs_fit
+from .legacy_rs import regression_model
 
 FUSED_NAME = "rs_real_identified_params.npz"
 
@@ -73,12 +74,19 @@ def bind_fused_rs_model(model, fit):
 
     # Check the physically consistent realization against the independent
     # base-parameter representation in the export, in our own joint frames.
-    data = model.createData()
-    rng = np.random.default_rng(121)
-    zero = np.zeros(6)
-    for q in rng.uniform(model.lowerPositionLimit, model.upperPositionLimit, (16, 6)):
-        y = pin.computeJointTorqueRegressor(model, data, q, rng.normal(size=6), rng.normal(size=6)).copy()
-        y -= pin.computeJointTorqueRegressor(model, data, q, zero, zero)
-        if not np.allclose(y @ pi, y[:, cols] @ beta, rtol=1e-7, atol=1e-9):
-            raise ValueError("动力学基参数与物理惯量或 RS 关节模型不匹配")
+    def matches(frames):
+        data = frames.createData()
+        rng = np.random.default_rng(121)
+        zero = np.zeros(6)
+        for q in rng.uniform(frames.lowerPositionLimit, frames.upperPositionLimit, (16, 6)):
+            y = pin.computeJointTorqueRegressor(frames, data, q, rng.normal(size=6), rng.normal(size=6)).copy()
+            y -= pin.computeJointTorqueRegressor(frames, data, q, zero, zero)
+            if not np.allclose(y @ pi, y[:, cols] @ beta, rtol=1e-7, atol=1e-9):
+                return False
+        return True
+
+    # Example 13 pins a historical Hopcan checkout. Its column reduction
+    # must match in that original basis, with the same residual tolerance.
+    if not matches(model) and not matches(regression_model(model)):
+        raise ValueError("动力学基参数与物理惯量或 RS 关节模型不匹配")
     return model, bind_rs_gravity(model, static)

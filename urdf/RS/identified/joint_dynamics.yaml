@@ -1,7 +1,7 @@
 # Identified RS parameters from rebot-dynamics-id @ 50fda2f. See LICENSE.
 schema_version: 2
 model: rebot_rs
-calibrated_urdf: rebot_rs.urdf
+calibrated_urdf: rebot_rs_step.urdf
 effective_delay_seconds: 0.0
 friction_model:
   type: compact_passive

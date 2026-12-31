@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""RS 弹簧回位：末端位姿偏离开启阻抗时的参考位姿时，笛卡尔阻抗产生恢复力矩。
+"""RS 弹簧回位。末端位姿偏离开启阻抗时的参考位姿时，笛卡尔阻抗产生恢复力矩。
+使用六轴流式反馈，目标为 250 Hz 发送 MIT 指令、100 Hz 更新重力和阻抗力矩。
 
-托稳机械臂，直接启动。就绪后默认 OFF，使用空夹爪 121 姿态带偏置重力补偿及 J3/J4 基础阻尼。
-优先加载本机 calibration/rs/default.urdf，未设置时使用内置 ReBot_Arm_RS_121.urdf。用 --urdf FILE 指定其他扩展 URDF，或用 --gravity-model static-121 加载原版 NPZ。
-默认打开调参窗口。停稳后点击“开启阻抗”或输入 on 设置弹簧点。默认采用末端等效质量阻尼及六关节弹簧。
-加 --no-joint-impedance 仅使用末端阻抗。输入 release 标记松手，输入 q 或关闭窗口请求回零退出。
+托稳机械臂，直接启动。就绪后默认 OFF，保留重力补偿及 J3/J4 基础阻尼。
+默认与案例 9 共用 calibration/rs/interactive.yaml 选定的模型和 MIT 调参。无配置时使用
+calibration/rs/default.urdf 或内置 121 姿态模型及硬件增益。用 --urdf FILE 指定其他模型。
+默认打开调参窗口。点击“开启阻抗”或输入 on 以当下姿态设置弹簧点。先 off 再 on 可重新设点。
+默认采用末端等效质量阻尼及六关节弹簧。
+加 --no-joint-impedance 仅使用末端阻抗。输入 release 标记松手，输入 q、按 Ctrl+C 或关闭窗口请求回零。
+请提前备好零位承托。六轴目标均为 0°，实测均在 ±1° 内即确认并失能。
 """
 
 import rs_hand_guidance as rs

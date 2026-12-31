@@ -24,7 +24,7 @@ from pinocchio.visualize import MeshcatVisualizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from reBotArm_control_py.kinematics import _resolve_urdf
+from reBotArm_control_py.kinematics import _resolve_urdf, load_robot_model
 
 
 class Visualizer:
@@ -52,7 +52,7 @@ class Visualizer:
         """
         urdf_path, package_dirs = _resolve_urdf(urdf_path)
 
-        self._model = pin.buildModelFromUrdf(urdf_path)
+        self._model = load_robot_model(urdf_path)
         self._data = self._model.createData()
 
         self._visual_model = pin.buildGeomFromUrdf(

@@ -67,6 +67,7 @@ def track_trajectory(
     ik_params: IKParams | None = None,
     null_gain: float = 0.0,
     controlled_joints: int | None = None,
+    *, checkpoint=None,
 ) -> List[JointTrajectoryPoint]:
     """用 CLIK（DLS 伪逆 + 零空间投影）跟踪笛卡尔轨迹。
 
@@ -108,6 +109,8 @@ def track_trajectory(
     for pt in traj.points():
         converged = False
         for _ in range(ik_params.max_iter):
+            if checkpoint is not None:
+                checkpoint()
             pin.computeJointJacobians(model, data, q)
             pin.updateFramePlacements(model, data)
 

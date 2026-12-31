@@ -1,5 +1,6 @@
 """Dynamics 动力学库 — 基于 Pinocchio 的刚体动力学参数解算。"""
 
+from .motion import Compensation, MotionDynamics
 from .robot_model import (
     load_dynamics_model,
     get_default_gravity,
@@ -43,6 +44,7 @@ from .centroidal import (
 )
 
 __all__ = [
+    "Compensation", "MotionDynamics",
     # robot_model
     "load_dynamics_model",
     "get_default_gravity",

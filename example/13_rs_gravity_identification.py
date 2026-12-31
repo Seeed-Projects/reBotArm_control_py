@@ -2,9 +2,11 @@
 """B601-RS empty-gripper static and dynamic identification with the original Hopcan scripts."""
 
 import argparse
+from contextlib import ExitStack
 import csv
 from hashlib import sha256
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -22,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from example import rs_dynamic_identification as dynamic
+from example.rs_dynamic_identification import BatchRestCheckFailed, RestCheckFailed
 from example.rs_urdf_export import publish, urdf_path
 from reBotArm_control_py.actuator import load_cfg
 from reBotArm_control_py.dynamics.identified_rs import DEFAULT_RS_IDENTIFICATION, load_identified_rs_model
@@ -40,6 +43,23 @@ ENV = dict(os.environ, MPLBACKEND="Agg", OPENBLAS_NUM_THREADS="1", PYTHONUNBUFFE
            PYTHONDONTWRITEBYTECODE="1")
 
 
+def check_rest(history, *, report=False):
+    """Check motion over the window, independent of each motor's absolute angle."""
+    span = np.ptp(history, axis=0)
+
+    def describe(j):
+        label = "J7（夹爪）" if j == 6 else f"J{j+1}"
+        return f"{label} 末次 {history[-1][j]:+.4f}°，波动 {span[j]:.4f}°"
+
+    if report:
+        for j in range(len(span)):
+            print(describe(j), flush=True)
+    bad = np.flatnonzero(span >= .25)
+    if bad.size:
+        details = "，".join(describe(j) for j in bad)
+        raise RestCheckFailed(f"未停稳，七轴波动须小于 0.25°。{details}。已停止，请核对设备与承托。")
+
+
 def read_routes():
     # Keep each original approach and return path, even for retries. A zero
     # pose_id is a historical waypoint or a target excluded from the 121 fit.
@@ -52,17 +72,23 @@ def read_routes():
     return routes
 
 
-def check_disabled(channel):
+def check_disabled(channel, *, report=False, entry=None):
     """Check fresh, stationary feedback including the gripper. No enable commands."""
     from motorbridge import Controller
 
+    if entry is not None:
+        from reBotArm_control_py.trajectory.collision import CollisionChecker
+        # Build meshes before sampling so loading them does not age the feedback.
+        guard = CollisionChecker(load_cfg("rebotarm_rs.yaml")["urdf_path"])
     bus = Controller(channel)
     motors, history = [], []
     hottest = 0.
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(bus.close)
         for i in range(1, 8):
             motor = bus.add_robstride_motor(i, 0xfd, "rs-06" if i <= 3 else "rs-00")
             motors.append(motor)
+            cleanup.callback(motor.robstride_set_active_report, False)
             motor.robstride_set_active_report(True)
         for _ in range(10):
             previous = [m.get_state_snapshot() for m in motors]
@@ -88,23 +114,18 @@ def check_disabled(channel):
                 angles.append(np.degrees(s.pos))
             history.append(angles)
             time.sleep(.025)
-        if np.max(np.abs(history)) >= 5 or np.ptp(history, axis=0).max() >= .25:
-            raise RuntimeError("请检查零位承托和夹爪，七轴须在零位 ±5° 内且静止")
-        print("确认七轴失能，角度 °", np.round(angles, 2), "温度 °C", [s.state.t_mos for s in batch])
-        return hottest
-    finally:
-        try:
-            for motor in motors:
-                motor.robstride_set_active_report(False)
-        finally:
-            bus.close()
+    check_rest(history, report=report)
+    if entry is not None and not guard.edge_clear(np.deg2rad(angles[:6]), entry):
+        raise RuntimeError("从实测姿态到本批起点的路径存在模型碰撞，未启动采集器")
+    print("确认七轴失能，角度 °", np.round(angles, 2), "温度 °C", [s.state.t_mos for s in batch])
+    return hottest
 
 
-def wait_until_ready(channel):
-    """Only retry a warm, otherwise healthy arm. Recheck all axes before enabling."""
+def wait_until_ready(channel, *, entry=None):
+    """Only retry heat automatically. Recheck all axes before enabling."""
     deadline = time.monotonic() + 600
     while True:
-        hottest = check_disabled(channel)
+        hottest = check_disabled(channel, entry=entry)
         if time.monotonic() >= deadline:
             raise RuntimeError("冷却等待超时，停止本轮采集")
         if hottest < 60:
@@ -122,12 +143,17 @@ def run_collector(channel, folder, rows):
     cmd = [sys.executable, "src/rebot_arm_collect_data.py", "--model", "rs",
            "--transport", "pcan", "--channel", channel, "--plan", str(plan),
            "--out", str(folder / "raw.csv"), "--vmax", "0.30", "--max-poses", "0"]
-    run_motion(channel, folder, cmd, UPSTREAM)
+    # The pinned plans start with Hopcan's positive, unclipped 0.10 rad approach.
+    first = min(rows, key=lambda row: int(row["order"]))
+    entry = np.array([float(first["q_" + joint]) for joint in JOINTS]) + .10
+    run_motion(channel, folder, cmd, UPSTREAM, entry=entry)
 
 
-def run_motion(channel, folder, cmd, source):
-    wait_until_ready(channel)
+def run_motion(channel, folder, cmd, source, *, entry=None):
+    # Both pinned dynamic splits start at zero.
+    wait_until_ready(channel, entry=np.zeros(6) if entry is None else entry)
     interrupted = False
+    status = None
 
     def on_interrupt(*_):
         # The foreground child gets the same terminal SIGINT. Let its finally
@@ -149,7 +175,12 @@ def run_motion(channel, folder, cmd, source):
                 status = child.wait()
         finally:
             signal.signal(signal.SIGINT, previous)
-            check_disabled(channel)
+            try:
+                check_disabled(channel)
+            except RestCheckFailed as exc:
+                if status == 0 and not interrupted:
+                    raise BatchRestCheckFailed(str(exc)) from exc
+                raise
     if interrupted or status:
         raise RuntimeError(f"本批中断或异常退出（{status}），保留原始记录，不继续运动")
 
@@ -199,6 +230,71 @@ def save_pairs(path, pairs):
             writer.writerows(pair)
 
 
+def save_progress(work, accepted):
+    save_pairs(work / "merged.csv", (accepted[k] for k in sorted(accepted)))
+    missing = sorted(TARGETS - accepted.keys())
+    (work / "missing.txt").write_text(" ".join(map(str, missing)))
+    print(f"已采 {len(accepted)}/{len(TARGETS)} · 缺少 {len(missing)} 个，详见 missing.txt", flush=True)
+    return missing
+
+
+def checked_samples(folder, rows):
+    """Bind a data-only checkpoint to the actual plan, ordered pairs and terminal log."""
+    with (folder / "plan.csv").open(newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames != PLAN_HEADER or list(reader) != [
+                {key: row[key] for key in PLAN_HEADER} for row in rows]:
+            raise ValueError("本批 plan.csv 与静态采集路线不符")
+    if not (folder / "collector.log").read_text(encoding="utf-8").rstrip().endswith("\nfinish"):
+        raise ValueError("本批没有正常结束的采集日志")
+    samples = {}
+    accept_batch(rows, folder, samples)
+    digests = {name: sha256((folder / name).read_bytes()).hexdigest()
+               for name in ("plan.csv", "raw.csv", "collector.log")}
+    return samples, digests
+
+
+def save_samples_only(folder, rows, accepted, reason):
+    """Persist verified samples without certifying that the arm was parked."""
+    samples, digests = checked_samples(folder, rows)
+    with (folder / "samples_only.json").open("x", encoding="utf-8") as f:
+        json.dump(dict(postcheck_passed=False, reason=reason, sha256=digests,
+                       pose_ids=sorted(samples)), f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    for pose, pair in samples.items():
+        accepted.setdefault(pose, pair)
+    save_progress(folder.parent, accepted)
+    print("已保存本批有效数据。下次续采跳过已收齐的批次。", flush=True)
+
+
+def resume_samples(channel, work, routes):
+    """Read only checkpointed batches. Never assume an orphaned raw CSV is complete."""
+    if (work / "session.txt").read_text() != f"{PLAN_DIGEST} {channel}":
+        raise ValueError("采集路线或 CAN 通道与原会话不一致")
+    accepted = {}
+    partial_batches = []
+    for folder in sorted(work.iterdir()):
+        partial = folder / "samples_only.json"
+        if not partial.is_file() and not (folder / "complete").is_file():
+            continue
+        name = folder.name.split("_")[-1]
+        rows = routes[name]
+        if partial.is_file():
+            info = json.loads(partial.read_text(encoding="utf-8"))
+            samples, digests = checked_samples(folder, rows)
+            if (info.get("postcheck_passed") is not False or info.get("sha256") != digests
+                    or info.get("pose_ids") != sorted(samples)):
+                raise ValueError(f"{name} 采样文件与保存的记录不符")
+            for pose, pair in samples.items():
+                accepted.setdefault(pose, pair)
+            partial_batches.append(name)
+        else:
+            accept_batch(rows, folder, accepted)
+    if partial_batches:
+        print(f"已恢复历史批次 {', '.join(partial_batches)} 的有效样本。原批后复查记录保留。")
+    return accepted
+
+
 def collect_round(channel, work, routes, accepted):
     """Run each original route at most once if it still contains a missing target."""
     for name, rows in routes.items():
@@ -208,28 +304,21 @@ def collect_round(channel, work, routes, accepted):
         print(f"{name} · 原路线 {len(rows)} 个位置，含 {len(pending)} 个待采目标 · {channel}", flush=True)
         folder = work / (datetime.now().strftime("%Y%m%d%H%M%S%f") + "_" + name)
         folder.mkdir()
-        run_collector(channel, folder, rows)
+        try:
+            run_collector(channel, folder, rows)
+        except BatchRestCheckFailed as exc:
+            save_samples_only(folder, rows, accepted, str(exc))
+            raise
         accept_batch(rows, folder, accepted)
         (folder / "complete").touch()
-        save_pairs(work / "merged.csv", (accepted[k] for k in sorted(accepted)))
-        missing = sorted(TARGETS - accepted.keys())
-        (work / "missing.txt").write_text(" ".join(map(str, missing)))
-        print(f"已采 {len(accepted)}/{len(TARGETS)} · 缺少 {len(missing)} 个，详见 missing.txt")
-        if not missing:
+        if not save_progress(work, accepted):
             return
 
 
-def collect(channel, work, routes, resume):
-    marker = work / "session.txt"
-    session = f"{PLAN_DIGEST} {channel}"
-    if resume:
-        if marker.read_text() != session:
-            raise ValueError("采集路线或 CAN 通道与原会话不一致")
-    else:
-        marker.write_text(session)
-    accepted = {}
-    for done in sorted(work.glob("*/complete")):
-        accept_batch(routes[done.parent.name.split("_")[-1]], done.parent, accepted)
+def collect(channel, work, routes, resume, *, auto_real=False):
+    if not resume:
+        (work / "session.txt").write_text(f"{PLAN_DIGEST} {channel}")
+    accepted = resume_samples(channel, work, routes)
     if accepted.keys() == TARGETS:
         return np.stack([accepted[k] for k in sorted(accepted)])
     print("仅适用原装空夹爪 B601-RS。原脚本将使能七轴，夹爪归零，自动运动并尝试回零失能。")
@@ -238,7 +327,7 @@ def collect(channel, work, routes, resume):
     print("现场须有人值守急停。Ctrl+C 会尝试回零，不能替代硬件急停。续采须为同一台、同一配置。")
     print(f"{channel} · 已采 {len(accepted)}/{len(TARGETS)} · 自动循环补采至采齐，连续 {MAX_STALLED_ROUNDS} 轮无新增则暂停。")
     print("批间回零失能或等待冷却后会自动重新使能，请保持净空，直至采集结束。")
-    if not sys.stdin.isatty() or input("确认现场就绪，输入 START 启动全部采集和补采，其他输入暂停：").strip() != "START":
+    if not sys.stdin.isatty() or (not auto_real and input("现场就绪后输入 START 开始，其他输入暂停：").strip() != "START"):
         raise RuntimeError("采集已暂停")
     round_number = stalled = 0
     while accepted.keys() != TARGETS:
@@ -296,8 +385,12 @@ def fit(pairs, work, output, model):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-disabled", action="store_true",
+                      help="仅连接 CAN 检查七轴失能反馈，临时开关主动上报，不使能、不运动、不写零点")
     mode.add_argument("--collect", "--static", action="store_true", help="静态采集，自动循环补采至 121 组")
     mode.add_argument("--all", action="store_true", help="先做静力学，再用本轮结果做动力学辨识")
+    parser.add_argument("--auto-real", action="store_true",
+                        help="与 --all 一起在现场终端启动真机，静态和动态间不询问，导出后退出")
     mode.add_argument("--dynamic", action="store_true", help="动态激励训练及验证，默认锁定内置 121 姿态重力")
     mode.add_argument("--export-urdf", nargs="?", type=Path, metavar="NPZ",
                       const=DEFAULT_RS_IDENTIFICATION.parent / "rs_static_121.npz",
@@ -313,6 +406,10 @@ def parse_args():
     parser.add_argument("--channel", default="can0")
     parser.add_argument("--output", type=Path, help="指定 .urdf 只导出单文件，指定 .npz 或默认时同时保留 NPZ")
     args = parser.parse_args()
+    if args.auto_real and (not args.all or args.dry_run):
+        parser.error("--auto-real 仅用于 --all 真机辨识，不可与离线预览合用")
+    if args.check_disabled and (args.resume or args.dry_run or args.output):
+        parser.error("--check-disabled 单独使用，可指定 --channel，不可与预览、续采或输出合用")
     if args.resume and (args.dynamic or args.fit or args.fit_dynamic or args.export_urdf):
         parser.error("--resume 仅用于静态采集或 --all")
     if args.static_params and not (args.dynamic or args.fit_dynamic):
@@ -331,6 +428,19 @@ def main():
     use_static = bool(args.collect or args.all or args.resume or args.fit)
     preview = args.dry_run or not (use_static or use_dynamic)
     try:
+        if args.auto_real:
+            if not sys.stdin.isatty():
+                raise RuntimeError("自动真机辨识须从现场终端启动")
+            print(f"真机自动辨识 · {args.channel} · 静态 → 动态 {args.speed:g} 倍训练和验证 → 导出后退出。"
+                  "检查通过后自动使能，请全程保持净空并值守急停。", flush=True)
+        if args.check_disabled:
+            print(f"{args.channel} · 仅检查七轴失能反馈，临时开关主动上报，不使能、不发运动指令、不写零点。",
+                  flush=True)
+            hottest = check_disabled(args.channel, report=True)
+            if hottest >= 60:
+                raise RuntimeError(f"最高温度 {hottest:g} °C，未低于 60°C。单次检查结束，不会自动启动。")
+            print("本次失能检查通过，已退出。实际采集前仍会复查。")
+            return 0
         routes = read_routes()
         model = load_identified_rs_model(load_robot_model(load_cfg("rebotarm_rs.yaml")["urdf_path"]))
         if args.export_urdf:
@@ -356,8 +466,19 @@ def main():
         if use_static or not use_dynamic:
             print("121 姿态（基础 100 + J3 12 + 折叠 9）· 原路线含过渡和补采")
             if preview:
-                for name, rows in routes.items():
-                    print(f"{name} · {len(rows)} 个位置")
+                if args.resume:
+                    saved = resume_samples(args.channel, args.resume.expanduser().resolve(), routes)
+                    missing = TARGETS - saved.keys()
+                    print(f"续采预览 · 已采 {len(saved)}/{len(TARGETS)}，还差 {len(missing)} 个静态目标")
+                    for name, rows in routes.items():
+                        pending = {int(row["pose_id"]) for row in rows} & missing
+                        if pending:
+                            print(f"{name} · {len(rows)} 个位置，含 {len(pending)} 个待采目标")
+                            missing -= pending
+                    print("以上按各批均成功估算，未采齐时按原路线补采。")
+                else:
+                    for name, rows in routes.items():
+                        print(f"{name} · {len(rows)} 个位置")
                 print(PLAN)
         if use_dynamic:
             print("动态辨识锁定静态重力 ·", "本轮实测结果" if args.all else source, flush=True)
@@ -387,8 +508,9 @@ def main():
                           "--output", str(output)]
                 if args.all:
                     resume.extend(["--all", "--speed", str(args.speed), "--hopcan-dir", str(args.hopcan_dir)])
-                print("同机续采命令", shlex.join(resume))
-                pairs = collect(args.channel, work, routes, bool(args.resume))
+                if not args.auto_real:
+                    print("同机续采命令", shlex.join(resume))
+                pairs = collect(args.channel, work, routes, bool(args.resume), auto_real=args.auto_real)
             results = work / ("fit_" + stamp)
             results.mkdir()
             source = results / "rs_gravity.npz" if args.all else output
@@ -401,15 +523,19 @@ def main():
             if args.fit_dynamic:
                 records = [p.expanduser().resolve() for p in args.fit_dynamic]
             else:
-                print("复用本轮静态结果的动态采集命令", shlex.join([
-                    sys.executable, script, "--dynamic", "--static-params", str(gravity),
-                    "--hopcan-dir", str(args.hopcan_dir), "--channel", args.channel,
-                    "--speed", str(args.speed), "--output", str(output)]))
-                records = dynamic.collect_dynamic(args, folder, run_motion)
-            print("仅重新拟合（不连接 CAN）", shlex.join([
-                sys.executable, script, "--fit-dynamic", *map(str, records), "--static-params", str(gravity),
-                "--hopcan-dir", str(args.hopcan_dir), "--output", str(output)]), flush=True)
+                if not args.auto_real:
+                    print("复用本轮静态结果的动态采集命令", shlex.join([
+                        sys.executable, script, "--dynamic", "--static-params", str(gravity),
+                        "--hopcan-dir", str(args.hopcan_dir), "--channel", args.channel,
+                        "--speed", str(args.speed), "--output", str(output)]))
+                records = dynamic.collect_dynamic(args, folder, run_motion, recheck=wait_until_ready)
+            if not args.auto_real:
+                print("仅重新拟合（不连接 CAN）", shlex.join([
+                    sys.executable, script, "--fit-dynamic", *map(str, records), "--static-params", str(gravity),
+                    "--hopcan-dir", str(args.hopcan_dir), "--output", str(output)]), flush=True)
             dynamic.fit_dynamic(args, model, gravity, records, folder, output, ENV)
+            if args.auto_real:
+                print(f"辨识完成，已停止。模型 {urdf_path(output)}")
         return 0
     except (KeyboardInterrupt, EOFError, OSError, ValueError, TypeError, KeyError, RuntimeError,
             subprocess.CalledProcessError) as exc:

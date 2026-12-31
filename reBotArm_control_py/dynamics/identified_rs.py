@@ -6,8 +6,11 @@ import numpy as np
 import pinocchio as pin
 import yaml
 
+from .._resources import ASSETS
+from .legacy_rs import calibrated_model
 
-DEFAULT_RS_IDENTIFICATION = Path(__file__).resolve().parents[2] / "urdf/RS/identified/joint_dynamics.yaml"
+
+DEFAULT_RS_IDENTIFICATION = ASSETS / "urdf/RS/identified/joint_dynamics.yaml"
 
 
 def load_identified_rs_model(control_model, export=DEFAULT_RS_IDENTIFICATION):
@@ -24,7 +27,7 @@ def load_identified_rs_model(control_model, export=DEFAULT_RS_IDENTIFICATION):
     if [j["name"] for j in params] != names:
         raise ValueError("辨识参数的六轴名称或顺序不匹配")
     rotor = np.array([j["armature_kg_m2"] for j in params], dtype=float)
-    source = pin.buildModelFromUrdf(str(export.parent / cfg["calibrated_urdf"]))
+    source = calibrated_model((export.parent / cfg["calibrated_urdf"]).read_bytes())
     return bind_identified_rs_model(control_model, source, rotor)
 
 

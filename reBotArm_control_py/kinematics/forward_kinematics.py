@@ -47,6 +47,8 @@ def compute_fk(
     if frame_name is None:
         frame_id = get_end_effector_frame_id(model)
     else:
+        if not model.existFrame(frame_name):
+            raise ValueError(f"Missing end-effector frame {frame_name}")
         frame_id = model.getFrameId(frame_name)
 
     oMf = data.oMf[frame_id]

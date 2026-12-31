@@ -5,9 +5,11 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from example.rs_training_plan import FOLD_PAIRS, fit_inputs, inspect_fold, write_plan
 from example.rs_urdf_export import publish
 from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, load_fused_rs_model
 from reBotArm_control_py.dynamics.static_rs import (
@@ -31,6 +33,14 @@ FILES = {
 SPLITS = ("train", "val")
 
 
+class RestCheckFailed(RuntimeError):
+    """Fresh disabled feedback failed the stillness check."""
+
+
+class BatchRestCheckFailed(RestCheckFailed):
+    """A collector exited successfully, but its subsequent rest check failed."""
+
+
 def verify_sources(source):
     for name, expected in FILES.items():
         path = source / name
@@ -38,10 +48,10 @@ def verify_sources(source):
             raise ValueError(f"缺少或不匹配 {path}，请用 --hopcan-dir 指向 Hopcan 动力学仓库 {REVISION}")
 
 
-def collector(args, split, output):
+def collector(args, split, output, trajectory):
     return [sys.executable, "src/collect_hardware_dynamic.py", "--model", "rs",
             "--transport", "pcan", "--channel", args.channel, "--split", split,
-            "--speed", str(args.speed), "--out", str(output)]
+            "--speed", str(args.speed), "--traj", str(trajectory.resolve()), "--out", str(output)]
 
 
 def preview(args, model, env):
@@ -53,17 +63,24 @@ def preview(args, model, env):
         raise ValueError(f"动态辨识依赖缺失，请运行 uv sync --extra identification · {exc}") from exc
     if args.fit_dynamic:
         return
-    for split in SPLITS:
-        plan = np.loadtxt(args.hopcan_dir / f"result/generate_traj/rs_{split}_traj.csv",
-                          delimiter=",", skiprows=1)
-        q = plan[:, 1:]
-        if (not np.isfinite(plan).all() or np.any(np.diff(plan[:, 0]) <= 0)
-                or np.any(q < model.lowerPositionLimit) or np.any(q > model.upperPositionLimit)
-                or np.max(np.abs(q[[0, -1]])) > 1e-6):
-            raise ValueError(f"动态轨迹 {split} 不符合本地 RS 关节范围或起止条件")
-        print(f"{split} · J1–J6 指令范围 °", np.round(np.degrees([q.min(0), q.max(0)]), 1), flush=True)
-        subprocess.run(collector(args, split, f"{split}.csv") + ["--dry-run"],
-                       cwd=args.hopcan_dir, env=env, check=True)
+    print("轨迹预览只核对指令，实机跟踪偏差可能改变部件间隙。", flush=True)
+    with TemporaryDirectory(prefix="rs-preview-") as tmp:
+        for split in SPLITS:
+            trajectory = Path(tmp) / f"rs_{split}_traj.csv"
+            plan = write_plan(args.hopcan_dir, split, trajectory)
+            q = plan[:, 1:]
+            if (not np.isfinite(plan).all() or np.any(np.diff(plan[:, 0]) <= 0)
+                    or np.any(q < model.lowerPositionLimit) or np.any(q > model.upperPositionLimit)
+                    or np.max(np.abs(q[[0, -1]])) > 1e-6):
+                raise ValueError(f"动态轨迹 {split} 不符合本地 RS 关节范围或起止条件")
+            print(f"{split} · J1–J6 指令范围 °", np.round(np.degrees([q.min(0), q.max(0)]), 1), flush=True)
+            if getattr(args, "dry_run", False):
+                from reBotArm_control_py.actuator import load_cfg
+                distance = inspect_fold(q, load_cfg("rebotarm_rs.yaml")["urdf_path"])
+                print(f"{split} · 动态指令及插值抽检未发现模型碰撞。历史重叠的 {len(FOLD_PAIRS)} 对网格"
+                      f"在指令点的最小间距 {distance*1000.:.1f} mm，仅指夹爪座与连杆。", flush=True)
+            subprocess.run(collector(args, split, Path(tmp) / f"{split}.csv", trajectory) + ["--dry-run"],
+                           cwd=args.hopcan_dir, env=env, check=True)
 
 
 def check_records(path, split, expected=None):
@@ -83,25 +100,84 @@ def check_records(path, split, expected=None):
             raise ValueError(f"{split} 轨迹未完成或与计划不一致")
 
 
-def collect_dynamic(args, folder, run_motion):
+def _verified_split(batch, split, expected):
+    log = (batch / "collector.log").read_text(encoding="utf-8")
+    if "收到 Ctrl+C" in log or "[采集完成]" not in log or "finish" not in log.splitlines():
+        raise RuntimeError(f"{split} 采集未完整结束，停止后续运动和拟合")
+    record = batch / f"rs_{split}_real_records.npz"
+    check_records(record, split, expected)
+    return record
+
+
+def _digest(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def _split_info(args, batch, split, previous):
+    """Bind a completed recording to its session, command file and static model."""
+    return dict(run=batch.parent.name, channel=args.channel, speed=args.speed,
+                gravity=_digest(batch.parent / "rs_gravity.npz"),
+                plan=_digest(batch / f"rs_{split}_traj.csv"),
+                log=_digest(batch / "collector.log"),
+                record=_digest(batch / f"rs_{split}_real_records.npz"),
+                train=_digest(previous[0]) if previous else None)
+
+
+def collect_dynamic(args, folder, run_motion, *, recheck=None):
     print("动态激励将自动运行 train 和 val，两段之间回零失能、复查、自动再使能。")
     print("仅原装空夹爪 RS。复核整段扫掠空间、回程、承托、防坠和线缆，固定底座，清场并全程值守急停。")
     print("原脚本绕过 SDK 温控和运动保护。Ctrl+C 会尝试回零，不能替代急停。")
-    if not sys.stdin.isatty() or input("确认动态激励现场就绪，输入 DYNAMIC 开始：").strip() != "DYNAMIC":
+    automatic = getattr(args, "auto_real", False)
+    if not sys.stdin.isatty() or (not automatic and
+            input("确认动态激励现场就绪，输入 DYNAMIC 开始：").strip() != "DYNAMIC"):
         raise RuntimeError("动态采集已取消，已有静态参数保留")
+    session = folder.parent
+    if automatic and (session / "auto_val.json").exists() and not (session / "auto_train.json").exists():
+        raise ValueError("已有验证记录但缺少对应训练记录，请核对会话")
     records = []
     for split in SPLITS:
         verify_sources(args.hopcan_dir)
         batch = folder / split
         batch.mkdir()
         output = batch / f"rs_{split}_real_records.csv"
-        run_motion(args.channel, batch, collector(args, split, output), args.hopcan_dir)
-        log = (batch / "collector.log").read_text(encoding="utf-8")
-        if "收到 Ctrl+C" in log or "[采集完成]" not in log or "finish" not in log.splitlines():
-            raise RuntimeError(f"{split} 采集未完整结束，停止后续运动和拟合")
-        records.append(output.with_suffix(".npz"))
-        trajectory = args.hopcan_dir / f"result/generate_traj/rs_{split}_traj.csv"
-        check_records(records[-1], split, np.loadtxt(trajectory, skiprows=1, delimiter=",")[:, 1:])
+        trajectory = batch / f"rs_{split}_traj.csv"
+        plan = write_plan(args.hopcan_dir, split, trajectory)
+        checkpoint = session / f"auto_{split}.json"
+        if automatic and checkpoint.is_file():
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            info = saved["data"]
+            run = info["run"]
+            if not run.startswith("dynamic_") or Path(run).name != run:
+                raise ValueError("动态记录目录无效")
+            original = session / run / split
+            if (info != _split_info(args, original, split, records)
+                    or info["gravity"] != _digest(folder / "rs_gravity.npz")
+                    or info["plan"] != _digest(trajectory)):
+                raise ValueError(f"{split} 已保存的参数、路线或记录不一致，未启动")
+            record = _verified_split(original, split, plan[:, 1:])
+            if saved["postcheck_passed"] is not True:
+                if recheck is None:
+                    raise RuntimeError("上次批后检查未通过，须复查七轴")
+                recheck(args.channel)
+            print(f"{split} 已核验，沿用本会话记录，不重复运动。", flush=True)
+        else:
+            rest_error = None
+            try:
+                run_motion(args.channel, batch, collector(args, split, output, trajectory), args.hopcan_dir)
+            except BatchRestCheckFailed as exc:
+                if not automatic:
+                    raise
+                rest_error = exc
+            record = _verified_split(batch, split, plan[:, 1:])
+            if automatic:
+                data = _split_info(args, batch, split, records)
+                with checkpoint.open("x", encoding="utf-8") as stream:
+                    json.dump(dict(data=data, postcheck_passed=rest_error is None,
+                                   reason=str(rest_error) if rest_error else None), stream, ensure_ascii=False)
+            if rest_error is not None:
+                print(f"{split} 记录已核验并保留，本次停止。", flush=True)
+                raise rest_error
+        records.append(record)
     return records
 
 
@@ -122,9 +198,10 @@ def fit_dynamic(args, model, gravity, records, folder, output, env):
         raise ValueError("需要独立的训练、验证两组实机记录")
     for path, split in zip(records, SPLITS):
         check_records(path, split)
+    inputs, preprocessing = fit_inputs(args.hopcan_dir, records, folder)
     cmd = [sys.executable, "src/identify_dynamics.py", "--model", "rs", "--mode", "real",
-           "--static-params", str(gravity), "--train", str(records[0]), "--val", str(records[1]),
-           "--torque-key", "tau", "--vel-mode", "diff", "--trim-edges", "100", "--filter-cutoff", "2.5",
+           "--static-params", str(gravity), "--train", str(inputs[0]), "--val", str(inputs[1]),
+           "--torque-key", "tau", *preprocessing,
            "--output-dir", str(folder), "--no-plot"]
     subprocess.run(cmd, cwd=args.hopcan_dir, check=True, env=env)
     report = json.loads((folder / "rs_real_report.json").read_text(encoding="utf-8"))

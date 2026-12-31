@@ -23,6 +23,11 @@ __pycache__/
 
 
 
-# Per-arm RS gravity identification
+# Device-specific identification, hardware logs and local attachments
 /calibration/
-/logs/rs_gravity_identification/
+/logs/
+/.codex-attachments/
+
+# Local B601 offline validation traces, plots and videos
+/artifacts/b601/
+/.venv-b601/

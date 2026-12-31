@@ -141,6 +141,7 @@ def window(channel):
         if root.tk.call("tk", "windowingsystem") == "x11" and face.measure("中") < 16:
             face.configure(size=-16)
     damping_only = config["damping_only"]
+    rs_guiding = config.get("hardware", "RS") == "RS"
     control = PanelText("Damping", "阻尼") if damping_only else PanelText("Impedance", "阻抗")
     modes = ("fixed", "mass")
     chinese = False
@@ -215,9 +216,15 @@ def window(channel):
         row=1 + len(labels), column=2, columnspan=5, sticky="w")
     caption(ttk.Label(form), *units).grid(row=2 + len(labels), column=0, columnspan=7, sticky="w", pady=(4, 0))
     ttk.Label(frame, textvariable=live, justify="left").grid(sticky="w", pady=10)
-    hint = (PanelText("Stop before switching damping.", "停稳后切换阻尼。") if damping_only else
-            PanelText("Stop before enabling impedance to set the current pose as the reference.",
-                      "停稳后开启阻抗，当前位置和姿态将成为弹簧点。"))
+    if rs_guiding:
+        hint = (PanelText("Toggle damping while guiding. Stop before applying settings.",
+                          "手拖中可开关阻尼。请停稳后应用参数。") if damping_only else
+                PanelText("Enabling sets the current pose as the spring reference. Turn off and on to reset it.",
+                          "开启时记录当前位置和姿态。要换弹簧点，先关闭再开启。"))
+    else:
+        hint = (PanelText("Stop before switching damping.", "停稳后切换阻尼。") if damping_only else
+                PanelText("Stop before enabling impedance to set the current pose as the reference.",
+                          "停稳后开启阻抗，当前位置和姿态将成为弹簧点。"))
     caption(ttk.Label(frame, wraplength=640), hint.en + "\nClosing this window requests a return home and exit.",
             hint.zh + "\n关闭窗口将请求回零退出。").grid(sticky="w", pady=(0, 8))
     actions = ttk.Frame(frame)
@@ -295,7 +302,11 @@ def window(channel):
             telemetry.set("")
             live.set("")
             return
-        if active:
+        if s.get("boundary_axes"):
+            axes = ", ".join(s["boundary_axes"])
+            status.set(tr(f"{control.en} {s['state']}\nJoint limit protection on {axes}",
+                          f"{control.zh} {s['state']}\n{axes} 边界保护"))
+        elif active:
             damping = tr("fixed", "固定") if s["mode"] == "fixed" else tr("mass-based", "等效质量")
             status.set(tr(f"{control.en} ON\nGravity compensation + {damping} damping",
                           f"{control.zh} ON\n重力补偿 + {damping}阻尼"))
@@ -378,9 +389,15 @@ def window(channel):
                     show_notice(PanelText(packet.get("message_en", packet["message"]), packet["message"]))
                 elif not pending and was_resuming != bool(packet.get("resume_damping")):
                     show_notice(PanelText("Damping resumed.", "已自动恢复阻尼。") if active else PanelText("", ""))
+                elif (rs_guiding and not pending and previous
+                      and previous.get("state") != packet["state"]):
+                    # A terminal switch must also replace the previous button acknowledgement.
+                    show_notice(PanelText(packet.get("message_en", ""), packet.get("message", "")))
                 if not pending:
                     for action, button in buttons.items():
                         allowed = active or (packet["state"] == "OFF" and action in ("switch", "apply"))
+                        if packet.get("boundary_axes") and action == "apply":
+                            allowed = False
                         if packet.get("resume_damping"):
                             allowed = action == "switch"
                         button.state(["!disabled"] if allowed else ["disabled"])
