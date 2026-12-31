@@ -38,6 +38,20 @@ class ExampleModelMappingTests(unittest.TestCase):
                 for joint in model.joints[7:]:
                     self.assertTrue(joint.shortname().startswith("JointModelP"))
 
+    def test_rs_visualizer_accepts_control_coordinates_and_keeps_pinion_meshes(self):
+        example = load_example("rs_visualizer", "sim/visualizer.py")
+        path = str(ROOT / "urdf/RS/urdf/ReBot_Arm_RS.urdf")
+        model = load_robot_model(path)
+        with patch.object(example.meshcat, "Visualizer"), patch.object(example, "MeshcatVisualizer"):
+            viz = example.Visualizer(open_browser=False, urdf_path=path)
+            self.assertEqual(list(viz.model.names), list(model.names))
+            self.assertFalse(viz.model.existJointName("pinion_joint"))
+            self.assertTrue(viz.model.existFrame("gripper_pinion"))
+            pinion = viz.model.getFrameId("gripper_pinion")
+            self.assertTrue(any(obj.parentFrame == pinion for obj in viz._visual_model.geometryObjects))
+            viz.update(pin.neutral(model))
+            viz._viz.display.assert_called_once()
+
     def test_ik_cli_reports_only_arm_angles(self):
         example = load_example("ik_example", "6_ik_test.py")
         for vendor, model, frame_id in self.models():
@@ -140,11 +154,13 @@ class ExampleModelMappingTests(unittest.TestCase):
             with self.subTest(example=filename):
                 example = load_example("arm_pose_example", filename)
                 robot, controller = Mock(), Mock()
-                robot.arm.num_joints = 6
-                robot.get_state.return_value = (np.array([0.] * 6 + [2.]), None, None)
-                with patch.object(example, "RebotArm", return_value=robot), \
-                        patch.object(example, "RebotArmEndPose", return_value=controller), \
-                        patch.object(example, "joint_to_pose", return_value=(np.zeros(3), np.array([.1, .2, .3]))) as pose, \
+                robot.temperature_stop_reason = robot.control_loop_error = None
+                controller.rebotarm = robot
+                controller.measured_positions.return_value = (np.zeros(6), 2.)
+                controller.last_error = None
+                shared = example.b601_interactive
+                with patch.object(shared, "make_controller", return_value=controller), \
+                        patch.object(shared, "joint_to_pose", return_value=(np.zeros(3), np.array([.1, .2, .3]))) as pose, \
                         patch("builtins.input", side_effect=["end_state", "1", "nan 0 0", "0.2 0 0.3 # keep orientation", "q"]), \
                         contextlib.redirect_stdout(io.StringIO()):
                     example.main()
@@ -153,6 +169,8 @@ class ExampleModelMappingTests(unittest.TestCase):
                 expected = dict(x=.2, y=0., z=.3, roll=.1, pitch=.2, yaw=.3)
                 if method == "move_to_traj":
                     expected["duration"] = 2.
+                robot.get_state.assert_not_called()
+                controller.measured_positions.assert_called()
                 getattr(controller, method).assert_called_once_with(**expected)
                 controller.end.assert_called_once_with()
 

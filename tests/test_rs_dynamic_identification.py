@@ -1,5 +1,7 @@
 """RS two-stage identification regression tests. No physical CAN required."""
 import importlib
+import json
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -10,6 +12,7 @@ import pinocchio as pin
 import pytest
 
 from example import rs_dynamic_identification as dyn
+from example import rs_training_plan as route
 from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, load_fused_rs_model
 from reBotArm_control_py.dynamics.static_rs import load_rs_static_gravity
 from reBotArm_control_py.dynamics.rs_urdf import load_rs_urdf
@@ -79,6 +82,7 @@ def test_dynamic_confirmation_and_interruption_do_not_advance(tmp_path, monkeypa
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", Mock(side_effect=["START", "DYNAMIC"]))
     monkeypatch.setattr(dyn, "verify_sources", lambda _: None)
+    monkeypatch.setattr(dyn, "write_plan", Mock(return_value=np.zeros((301, 7))))
     def interrupted(channel, batch, cmd, cwd):
         (batch / "collector.log").write_text("收到 Ctrl+C\n[采集完成]\nfinish\n")
     run = Mock(side_effect=interrupted)
@@ -89,6 +93,255 @@ def test_dynamic_confirmation_and_interruption_do_not_advance(tmp_path, monkeypa
         dyn.collect_dynamic(args, tmp_path, run)
     run.assert_called_once()
     assert not (tmp_path / "val").exists()
+
+
+def test_auto_resume_gripper_failure_keeps_train_and_checks_before_validation(tmp_path, monkeypatch):
+    args = SimpleNamespace(hopcan_dir=tmp_path, channel="fake", speed=1., auto_real=True)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("unexpected confirmation"))
+    monkeypatch.setattr(dyn, "verify_sources", lambda _: None)
+    order = []
+    plan = np.zeros((301, 7))
+    plan[:, 0] = np.arange(len(plan)) * .02
+
+    def write_plan(source, split, path):
+        path.write_text(split)
+        return plan
+
+    def acquire(channel, batch, cmd, source):
+        split = batch.name
+        order.append(split)
+        (batch / "collector.log").write_text("[采集完成]\nfinish\n")
+        q = plan[:, 1:]
+        np.savez(batch / f"rs_{split}_real_records.npz", model="rs", split=split,
+                 time=plan[:, 0], names=cal.JOINTS, qpos=q, qvel=q, tau=q, q_des=q)
+        raise cal.BatchRestCheckFailed("J7")
+
+    def retry(n, *, gravity="same", recheck=lambda _: order.append("check")):
+        folder = tmp_path / f"dynamic_{n}"
+        folder.mkdir()
+        (folder / "rs_gravity.npz").write_text(gravity)
+        return dyn.collect_dynamic(args, folder, acquire, recheck=recheck)
+
+    monkeypatch.setattr(dyn, "write_plan", write_plan)
+    with pytest.raises(cal.BatchRestCheckFailed, match="J7"):
+        retry(1)
+    assert order == ["train"] and not (tmp_path / "auto_val.json").exists()
+    with pytest.raises(cal.RestCheckFailed):
+        retry(2, recheck=Mock(side_effect=cal.RestCheckFailed("still offset")))
+    assert order == ["train"]
+    with pytest.raises(ValueError, match="不一致"):
+        retry(3, gravity="changed")
+    args.speed = .5
+    with pytest.raises(ValueError, match="不一致"):
+        retry(4)
+    args.speed = 1.
+    with pytest.raises(cal.BatchRestCheckFailed, match="J7"):
+        retry(5)
+    assert order == ["train", "check", "val"]
+    records = retry(6)
+    assert [p.parent.parent.name for p in records] == ["dynamic_1", "dynamic_5"]
+    assert order.count("train") == order.count("val") == 1
+    records[0].write_bytes(b"changed")
+    with pytest.raises(ValueError, match="不一致"):
+        retry(7)
+
+
+def test_one_command_auto_all_stops_at_export_and_never_prompts(tmp_path, monkeypatch):
+    session = tmp_path / "test_session"
+    session.mkdir()
+    (session / "session.txt").write_text(cal.PLAN_DIGEST + " fake")
+    output = tmp_path / "repeat.npz"
+    monkeypatch.setattr(sys, "argv", [
+        "13", "--all", "--auto-real", "--resume", str(session), "--channel", "fake",
+        "--speed", "1.0", "--output", str(output)])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("unexpected confirmation"))
+    monkeypatch.setattr(dyn, "preview", Mock())
+    monkeypatch.setattr(dyn, "verify_sources", lambda _: None)
+    monkeypatch.setattr(cal.subprocess, "Popen", lambda *a, **kw: pytest.fail("child process"))
+    calls = []
+
+    def static(channel, work, routes, accepted):
+        assert work == session and channel == "fake"
+        calls.append("static")
+        accepted.update({i: np.zeros((2, 19)) for i in cal.TARGETS})
+
+    def fit(pairs, folder, dest, model):
+        assert len(pairs) == 121
+        dest.write_bytes(BUILTIN.read_bytes())
+
+    def plan(source, split, path):
+        path.write_text(split)
+        return np.zeros((201, 7))
+
+    def record(channel, batch, cmd, source):
+        assert channel == "fake" and cmd[cmd.index("--speed") + 1] == "1.0"
+        calls.append(batch.name)
+        (batch / "collector.log").write_text("[采集完成]\nfinish\n")
+        q = np.zeros((201, 6))
+        np.savez(batch / f"rs_{batch.name}_real_records.npz", model="rs", split=batch.name,
+                 time=np.arange(201)*.02, names=cal.JOINTS, qpos=q, qvel=q, tau=q, q_des=q)
+
+    def export(args, model, gravity, records, folder, dest, env):
+        assert dest == output and len(records) == 2
+        calls.append("export")
+
+    monkeypatch.setattr(cal, "collect_round", static)
+    monkeypatch.setattr(cal, "fit", fit)
+    monkeypatch.setattr(dyn, "write_plan", plan)
+    monkeypatch.setattr(cal, "run_motion", record)
+    monkeypatch.setattr(dyn, "fit_dynamic", export)
+    assert cal.main() == 0
+    assert calls == ["static", "train", "val", "export"]
+
+
+def test_training_excludes_whole_fold_and_keeps_stationary_knots():
+    # Each sample has a unique label, except the coincident start and end
+    # of excitation 3. An accidental jump across the gap must be detectable.
+    t = np.arange(3482) * .02
+    q = np.tile(t[:, None], (1, 6))
+    q[1650] = q[1250]
+    q[1651:2300] = -99
+    plan = route.training_plan(np.column_stack((t, q)))
+    assert plan.shape == (3082, 7)
+    np.testing.assert_array_equal(plan[:, 0], t[:3082])
+    np.testing.assert_array_equal(plan[:1651, 1:], q[:1651])
+    np.testing.assert_array_equal(plan[1650:1776, 1:], q[1125:1251][::-1])
+    np.testing.assert_array_equal(plan[1900:, 1:], q[2300:])
+    assert np.all(plan[:, 1:] >= 0)
+    u = np.linspace(0., 1., 126)[:, None]
+    expected = q[1125] + (10*u**3 - 15*u**4 + 6*u**5) * (q[2300] - q[1125])
+    np.testing.assert_allclose(plan[1775:1901, 1:], expected, atol=1e-10)
+
+
+@pytest.fixture
+def pinned_hopcan():
+    if not (dyn.HOPCAN_DIR / "src/identify_dynamics.py").is_file():
+        pytest.skip("Hopcan RS checkout not installed")
+    dyn.verify_sources(dyn.HOPCAN_DIR)
+    return dyn.HOPCAN_DIR
+
+
+def test_preview_and_collector_use_same_plan_and_keep_validation(tmp_path, model, pinned_hopcan, monkeypatch):
+    pytest.importorskip("scipy.signal")
+    args = SimpleNamespace(hopcan_dir=pinned_hopcan, channel="fake", speed=1., fit_dynamic=None)
+    previews = {}
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "DYNAMIC")
+
+    def read_command(cmd):
+        split = cmd[cmd.index("--split") + 1]
+        path = Path(cmd[cmd.index("--traj") + 1])
+        assert path.is_absolute() and pinned_hopcan not in path.parents
+        assert cmd[cmd.index("--speed") + 1] == "1.0"
+        return split, np.loadtxt(path, delimiter=",", skiprows=1)
+
+    def preview(cmd, **kwargs):
+        assert "--dry-run" in cmd
+        split, plan = read_command(cmd)
+        previews[split] = plan
+
+    def recorded(channel, batch, cmd, source):
+        assert channel == "fake" and "--dry-run" not in cmd
+        split, plan = read_command(cmd)
+        np.testing.assert_array_equal(plan, previews[split])
+        (batch / "collector.log").write_text("[采集完成]\nfinish\n")
+        q = plan[:, 1:]
+        np.savez(batch / f"rs_{split}_real_records.npz", model="rs", split=split,
+                 time=plan[:, 0], names=cal.JOINTS, qpos=q, qvel=q*0, tau=q*0, q_des=q)
+
+    monkeypatch.setattr(dyn.subprocess, "run", preview)
+    dyn.preview(args, model, cal.ENV)
+    records = dyn.collect_dynamic(args, tmp_path, recorded)
+    assert len(records) == 2
+    train = previews["train"]
+    assert train.shape == (3082, 7)
+    assert train[-1, 0] == 61.62
+    np.testing.assert_array_equal(train[[0, -1], 1:], 0)
+    old = route.original(pinned_hopcan, "train")
+    assert np.abs(np.diff(train[:, 1:], axis=0)).max() <= np.abs(np.diff(old[:, 1:], axis=0)).max()
+    np.testing.assert_array_equal(previews["val"], route.original(pinned_hopcan, "val"))
+    inputs, flags = route.fit_inputs(pinned_hopcan, records, tmp_path)
+    assert inputs == records and "diff" in flags
+
+
+def test_different_recording_of_same_length_is_not_trimmed_by_index(tmp_path, pinned_hopcan):
+    records = [tmp_path / "train.npz", tmp_path / "val.npz"]
+    q = route.original(pinned_hopcan, "train")[:, 1:]
+    q[1800, 0] += .1
+    np.savez(records[0], q_des=q)
+    inputs, flags = route.fit_inputs(pinned_hopcan, records, tmp_path)
+    assert inputs == records and "diff" in flags
+    assert not (tmp_path / "preprocessing.json").exists()
+
+
+def test_replacement_transition_mesh_and_reach(tmp_path, pinned_hopcan):
+    from reBotArm_control_py.trajectory.collision import CollisionChecker
+
+    plan = route.write_plan(pinned_hopcan, "train", tmp_path / "train.csv")
+    guard = CollisionChecker(cal.load_cfg("rebotarm_rs.yaml")["urdf_path"])
+    data = guard.model.createData()
+    tip = guard.model.getFrameId("gripper_end")
+    bridge = plan[1650:1901, 1:]
+    for a, b in zip(bridge, bridge[1:]):
+        assert guard.edge_clear(a, b)
+    for q in bridge:
+        pin.framesForwardKinematics(guard.model, data, np.r_[q, 0., 0.])
+        xyz = data.oMf[tip].translation
+        assert .15 <= np.linalg.norm(xyz[:2]) <= .50
+        assert .12 <= xyz[2] <= .78
+
+
+def test_fold_report_includes_both_links_and_rejects_recorded_contact(tmp_path, pinned_hopcan):
+    urdf = cal.load_cfg("rebotarm_rs.yaml")["urdf_path"]
+    old = route.original(pinned_hopcan, "train")
+    plan = route.write_plan(pinned_hopcan, "train", tmp_path / "train.csv")
+    # The old commands themselves passed the contact test despite the
+    # extremely small gap. Compare the same mesh pairs across the change.
+    old_gap = route.inspect_fold(old[2058:2062, 1:], urdf)
+    bridge = route.inspect_fold(plan[1650:1901, 1:], urdf)
+    assert old_gap == pytest.approx(.001841, abs=.00001)
+    assert bridge == pytest.approx(.152469, abs=.00001)
+    assert route.inspect_fold(plan[:2, 1:], urdf) == pytest.approx(.100820, abs=.00001)
+    # Encoder record 1780 in the original full-speed run, not a motion target.
+    contact = np.array([-.96835458, .24275996, .64352441, -1.23029006, -.35627827, .77315032])
+    with pytest.raises(ValueError, match="碰撞"):
+        route.inspect_fold(np.vstack([old[1780, 1:], contact]), urdf)
+
+
+@pytest.mark.parametrize("speed", [.5, 1.])
+def test_legacy_fit_removes_contact_before_filtering(tmp_path, pinned_hopcan, speed):
+    pytest.importorskip("scipy.signal")
+    records = []
+    for split in dyn.SPLITS:
+        plan = route.original(pinned_hopcan, split)
+        q = plan[:, 1:]
+        pos = np.zeros_like(q)
+        tau = np.zeros_like(q)
+        if split == "train":
+            # A discontinuity separates the two retained runs. Any filtering,
+            # interpolation or differentiation across it produces a false spike.
+            pos[1651:2300] = 400
+            tau[1651:2300] = 200
+            pos[2300:] = 1
+        records.append(tmp_path / (split + ".npz"))
+        np.savez(records[-1], time=plan[:, 0]/speed, q_des=q, qpos=pos, tau=tau)
+    (train, val), flags = route.fit_inputs(pinned_hopcan, records, tmp_path)
+    assert "raw" in flags
+    with np.load(train) as z:
+        assert z["block_lengths"].tolist() == [1451, 982]
+        assert not np.any((z["source_time"] * speed > 33) & (z["source_time"] * speed < 46))
+        np.testing.assert_allclose(z["qvel"], 0, atol=1e-8)
+        np.testing.assert_allclose(z["qacc"], 0, atol=1e-7)
+        np.testing.assert_array_equal(z["tau"], 0.)
+        np.testing.assert_allclose(z["qpos"][1451:], 1, atol=1e-8)
+    with np.load(val) as z:
+        assert z["block_lengths"].tolist() == [1190]
+    info = json.loads((tmp_path / "preprocessing.json").read_text())
+    assert info["excluded_train_indices_inclusive"] == [1651, 2299]
+    with np.load(records[0]) as source:
+        assert source["tau"][2000, 0] == 200
 
 
 def test_dynamic_records_must_match_split_and_complete_trajectory(tmp_path):

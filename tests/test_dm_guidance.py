@@ -341,11 +341,14 @@ def dm_fit(rig, tmp_path):
     pin = guidance.pin
     fixed = pin.buildReducedModel(model, [7, 8], pin.neutral(model))
     reference = tmp_path / "ReBot_Arm_DM_fixed_gripper.urdf"
-    # Lock the two fingers at their neutral pose in the calibration URDF.
+    # The fixed-tool reference also locks the massless rack-driven pinion.
     tree = ET.parse(EXAMPLES.parent / rig.cfg["urdf_path"])
     for joint in tree.findall("joint"):
-        if joint.get("name") in ("finger_left", "finger_right"):
+        if joint.get("name") in ("finger_left", "finger_right", "pinion_joint"):
             joint.set("type", "fixed")
+            for child in list(joint):
+                if child.tag in ("mimic", "axis", "limit"):
+                    joint.remove(child)
     tree.write(reference)
     params = identified_dm.DM_PARAMS
     blocks = np.stack([fixed.inertias[i].toDynamicParameters() for i in range(1, 7)])

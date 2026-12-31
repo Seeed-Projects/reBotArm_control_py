@@ -1,5 +1,7 @@
 """Exercise the RS example with simulated CAN replies and a deterministic clock."""
 import csv
+import json
+import signal
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,7 +39,11 @@ class ExampleStartupTests(TestCase):
                 feedback_age_s=.001, feedback_sequence=7,
                 state=SimpleNamespace(arbitration_id=0, status_code=2, torq=float(i), t_mos=30., pos=self.q[i]))
             motor.send_mit.side_effect = lambda pos, vel, kp, kd, tau, i=i: self.follow(i, pos, kp)
-        bus = Mock()
+        bus = self.bus = Mock()
+        self.stream_positions = {}
+        self.poll_times = []
+        self.write_indices = []
+        bus.poll_feedback_once.side_effect = self.publish_frame
         by_id = {joint.motor_id: motor for joint, motor in zip(joints, self.motors)}
         bus.add_robstride_motor.side_effect = lambda motor_id, host_id, model: by_id[motor_id]
         self.enter_patch(ab, "Controller", Mock(return_value=bus))
@@ -46,6 +52,7 @@ class ExampleStartupTests(TestCase):
         self.addCleanup(folder.cleanup)
         self.csv = Path(folder.name) / "trial.csv"
         self.enter_patch(ab, "LOCAL_RS_URDF", self.csv.with_name("default.urdf"))
+        self.enter_patch(ab.b601_interactive, "RS_DEFAULT", self.csv.with_name("interactive.yaml"))
         self.run_args = (self.args, cfg, model, model.getFrameId(cfg["end_effector_frame"]), joints, self.csv)
 
     def enter_patch(self, module, name, value):
@@ -58,12 +65,92 @@ class ExampleStartupTests(TestCase):
             self.q[joint] = position
             self.motors[joint].get_state_snapshot.return_value.state.pos = position
 
+    def publish_frame(self):
+        """Only a controller poll publishes new status. Re-reading a snapshot is a cache hit."""
+        self.poll_times.append(self.now)
+        self.write_indices.append(self.motors[0].send_mit.call_count)
+        for i, motor in enumerate(self.motors):
+            snap = motor.get_state_snapshot.return_value
+            snap.feedback_sequence += 1
+            snap.state.pos = self.stream_positions[i]() if i in self.stream_positions else self.q[i]
+
+    def drag_torques(self, count):
+        # Select the first MIT batch after each drag update, excluding the q sample.
+        indices = self.write_indices[-count-1:-1]
+        return np.array([[m.send_mit.call_args_list[i].args[-1] for m in self.motors] for i in indices])
+
     def sleep(self, dt):
         self.now += dt
+
+    def open_stream_fixture(self):
+        model, joints = self.run_args[2], self.run_args[4]
+        stream = ab.RSGuideStream(self.motors, joints, self.bus, clock=ab.time,
+                                  check_status=ab.check_motor_status, max_age=ab.MAX_SAMPLE_SECONDS)
+        initial = [m.get_state_snapshot() for m in self.motors]
+        stream.start(ab.DragPositionCheck(model, self.q.copy(), self.now), initial)
+        self.zero = np.zeros(6)
+        stream.send(self.zero, self.zero, ab.BASE_KD, self.zero)
+        return stream
+
+    def test_stream_uses_each_encoders_timestamp_and_repeats_the_last_torque(self):
+        stream = self.open_stream_fixture()
+        a, b = [m.get_state_snapshot.return_value for m in self.motors[:2]]
+        b.feedback_age_s = .002
+        first = stream.next_feedback()
+        self.assertAlmostEqual(first.stamp, .008)
+        np.testing.assert_allclose(first.axis_stamps, [.009, .008, .009, .009, .009, .009])
+        stream.send(self.zero, self.zero, ab.BASE_KD, np.ones(6))
+        self.q[:2] += [.008, .011]
+        a.feedback_age_s, b.feedback_age_s = .003, .001
+        second = stream.next_feedback()
+        self.assertAlmostEqual(second.stamp, .017)
+        np.testing.assert_allclose(second.axis_stamps, [.017, .019, .019, .019, .019, .019])
+        self.assertAlmostEqual(first.axis_stamps[0], .009)
+        np.testing.assert_allclose(second.velocity, [1., 1., 0., 0., 0., 0.])
+        for motor in self.motors:
+            self.assertEqual([cmd.args[-1] for cmd in motor.send_mit.call_args_list], [0., 0., 0., 1., 1., 1.])
+            motor.robstride_get_param_f32_host_id.assert_not_called()
+
+    def test_one_frozen_sequence_cannot_refresh_the_batch_or_extend_its_deadline(self):
+        stream = self.open_stream_fixture()
+
+        def frozen_wrist():
+            self.publish_frame()
+            snap = self.motors[-1].get_state_snapshot.return_value
+            snap.feedback_sequence = 7
+            snap.feedback_age_s = 0.
+
+        self.bus.poll_feedback_once.side_effect = frozen_wrist
+        with self.assertRaisesRegex(RuntimeError, "反馈已过期"):
+            stream.next_feedback()
+        self.assertLessEqual(self.now, ab.MAX_SAMPLE_SECONDS + .0041)
+        self.assertGreater(stream.report()["cached_batches"], 1)
+        self.assertEqual(stream.report()["phases"]["startup"]["feedback"]["count"], 0)
+
+    def test_stream_does_not_replay_missed_slots_or_count_a_partial_send(self):
+        stream = self.open_stream_fixture()
+        self.sleep(.037)
+        stream.next_feedback()
+        stream.send(self.zero, self.zero, ab.BASE_KD, self.zero)
+        self.assertEqual(self.motors[0].send_mit.call_count, 2)
+        stream.next_feedback()
+        np.testing.assert_allclose(self.poll_times, [.037, .040])
+        self.motors[3].send_mit.side_effect = RuntimeError("write failed")
+        with self.assertRaisesRegex(RuntimeError, "write failed"):
+            stream.send(self.zero, self.zero, ab.BASE_KD, self.zero)
+        self.assertEqual(stream.report()["phases"]["startup"]["send"]["count"], 3)
+        self.assertEqual(self.motors[5].send_mit.call_count, 3)
+
+    def test_stream_rejects_a_backwards_sequence(self):
+        stream = self.open_stream_fixture()
+        self.motors[2].get_state_snapshot.return_value.feedback_sequence = 5
+        with self.assertRaisesRegex(RuntimeError, "joint3.*序号"):
+            stream.next_feedback()
 
     def test_preflight_only_reads(self):
         self.args.preflight = True
         ab.run(*self.run_args)
+        self.bus.poll_feedback_once.assert_not_called()
         for motor in self.motors:
             motor.robstride_set_active_report.assert_not_called()
             motor.ensure_mode.assert_not_called()
@@ -72,7 +159,56 @@ class ExampleStartupTests(TestCase):
             motor.disable.assert_not_called()
         self.assertFalse(self.csv.exists())
 
-    def test_static_gravity_through_impedance_off_home_and_unload(self):
+    def check_rs_stream(self):
+        counts = []
+        updates = []
+
+        def operator():
+            counts.append(feedforward.call_count)
+            updates.append(self.now)
+            return "q" if len(counts) == 101 else None
+
+        with patch.object(ab, "checked_feedforward", wraps=ab.checked_feedforward) as feedforward, \
+                patch.object(ab, "read_drag_command", side_effect=operator):
+            ab.run(*self.run_args)
+        np.testing.assert_array_equal(np.diff(counts), 1)
+        np.testing.assert_allclose(np.diff(updates), .01, atol=1.e-9)
+        result = json.loads(self.csv.with_suffix(".home.json").read_text())
+        self.assertTrue(result["home_confirmed"])
+        stats = result["stream"]
+        self.assertEqual((stats["target_send_hz"], stats["target_feedback_hz"]), (250., 100.))
+        for phase in ("startup", "drag", "home"):
+            values = stats["phases"][phase]
+            self.assertAlmostEqual(values["send"]["mean_hz"], 250.)
+            self.assertAlmostEqual(values["feedback"]["mean_hz"], 100.)
+        drag = stats["phases"]["drag"]
+        self.assertEqual(drag["gravity"]["count"], 100)
+        self.assertAlmostEqual(drag["gravity"]["mean_hz"], 100.)
+        self.assertAlmostEqual(drag["send"]["max_gap_ms"], 4.)
+        self.assertEqual(stats["rechecks"], 0)
+        for motor in self.motors:
+            # One register sweep on either side of enable. Everything from
+            # the ramp through the final HOME check comes from status frames.
+            self.assertEqual(motor.robstride_get_param_f32_host_id.call_count, 2)
+            self.assertEqual(motor.send_mit.call_count, 2 + sum(
+                phase["send"]["count"] for phase in stats["phases"].values()))
+            motor.disable.assert_called_once()
+
+    def test_damping_stream_rates_and_no_register_polling(self):
+        self.check_rs_stream()
+
+    def test_impedance_stream_rates_and_csv_per_feedback(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        self.args.joint_impedance = True
+        self.args.damping_mode = "mass"
+        self.check_rs_stream()
+        with self.csv.open() as source:
+            rows = list(csv.DictReader(source))
+        self.assertEqual(len(rows), 100)
+        np.testing.assert_allclose(np.diff([float(row["time_s"]) for row in rows]), .01)
+        self.assertEqual({row["damping_mode"] for row in rows}, {"mass"})
+
+    def test_static_gravity_through_impedance_off_and_guided_home(self):
         _, cfg, native, _, joints, _ = self.run_args
         model = ab.load_identified_rs_model(native)
         self.args.gravity_model = "static"
@@ -91,7 +227,8 @@ class ExampleStartupTests(TestCase):
             np.testing.assert_allclose([float(row[f"gravity_{j.name}_nm"]) for j in joints],
                                        gravity(self.initial))
         np.testing.assert_allclose(self.q, 0., atol=1e-12)
-        np.testing.assert_allclose([m.send_mit.call_args.args[-1] for m in self.motors], 0., atol=1e-12)
+        np.testing.assert_allclose([m.send_mit.call_args.args[-1] for m in self.motors],
+                                   gravity(np.zeros(6)), atol=1e-12)
 
     def test_static_gravity_damping_and_preflight(self):
         _, cfg, native, _, joints, _ = self.run_args
@@ -180,7 +317,7 @@ class ExampleStartupTests(TestCase):
             if takeover.is_set():
                 state.t_mos = 140.
 
-        def normal_home(model, motors, joints, torque_limit, *, gravity_fn=None):
+        def normal_home(model, motors, joints, torque_limit, *, gravity_fn=None, **kwargs):
             state.t_mos = 125.
             self.assertTrue(takeover.wait(2.))
             # The foreground's next motion frame must be rejected.
@@ -214,12 +351,12 @@ class ExampleStartupTests(TestCase):
             self.assertAlmostEqual(float(row["command_joint3_nm"]), expected[2])
             self.assertEqual(float(row["feedback_joint3_nm"]), 2.)
             self.assertEqual(float(row["feedback_joint3_age_s"]), .001)
-            self.assertEqual(int(row["feedback_joint3_sequence"]), 7)
+            self.assertGreater(int(row["feedback_joint3_sequence"]), 7)
 
     def test_hand_guidance_only_sends_gravity_and_opposing_drag(self):
-        # The following displacement is observed on the next 20 ms sample.
-        moves = iter([(None, .001), (None, .004), ("off", 0.),
-                      ("off", .004), (None, 0.), ("on", 0.), ("q", 0.)])
+        # The following displacement is observed on the next 10 ms sample.
+        moves = iter([(None, .0005), (None, .002), (None, .002),
+                      ("off", .002), (None, .002), ("on", 0.), ("q", 0.)])
         pose_samples = []
 
         def operator():
@@ -233,13 +370,13 @@ class ExampleStartupTests(TestCase):
             ab.run(*self.run_args)
         home.assert_called_once()
         model = self.run_args[2]
-        commands = np.array([[call.args[-1] for call in motor.send_mit.call_args_list[-6:]]
-                             for motor in self.motors]).T
+        commands = self.drag_torques(6)
         gravity = np.array([ab.checked_feedforward(model, model.createData(),
                             ab.pad_q_for_model(model, q), np.zeros(6)) for q in pose_samples[:-1]])
         drag = commands - gravity
-        np.testing.assert_allclose(drag[[0, 3, 4, 5]], 0., atol=1e-10)
-        self.assertLess(drag[2, 0], drag[1, 0])  # moving "off" command was rejected
+        np.testing.assert_allclose(drag[[0, 3, 4]], 0., atol=1e-10)
+        self.assertLess(drag[2, 0], drag[1, 0])
+        self.assertLess(drag[5, 0], 0.)  # Back ON in motion, without a second command.
         self.assertLess(drag[1, 0], 0.)
         self.assertLessEqual(np.max(np.abs(drag)), self.args.torque_limit + 1e-12)
         for motor, base in zip(self.motors, ab.BASE_KD):
@@ -248,7 +385,7 @@ class ExampleStartupTests(TestCase):
             motor.disable.assert_called_once()
 
     def test_hand_guidance_continues_after_fast_drag_until_operator_quits(self):
-        steps = iter([.08, -.07, 0.])  # +4 and -3.5 rad/s at 20 ms.
+        steps = iter([.04, -.035, 0.])  # +4 and -3.5 rad/s at 10 ms.
         def move():
             step = next(steps, None)
             if step is None:
@@ -323,7 +460,7 @@ class ExampleStartupTests(TestCase):
         with patch.object(ab, "read_drag_command", side_effect=operator), patch.object(ab, "safe_home_after_drag"):
             ab.run(*self.run_args)
         model = self.run_args[2]
-        sent = np.array([[call.args[-1] for call in motor.send_mit.call_args_list[-5:]] for motor in self.motors]).T
+        sent = self.drag_torques(5)
         gravity = [ab.checked_feedforward(model, model.createData(), ab.pad_q_for_model(model, q), np.zeros(6))
                    for q in poses[:-1]]
         task = sent - gravity
@@ -370,7 +507,7 @@ class ExampleStartupTests(TestCase):
             actual = np.array([[float(row[f"task_{j.name}_nm"]) for j in self.run_args[4]]
                                for row in csv.DictReader(stream)])
         spring = -ab.JOINT_STIFFNESS * delta
-        np.testing.assert_allclose(actual[1], spring - ab.JOINT_DAMPING * delta / ab.SAMPLE_PERIOD)
+        np.testing.assert_allclose(actual[1], spring - ab.JOINT_DAMPING * delta * ab.FEEDBACK_HZ)
         np.testing.assert_allclose(actual[2], spring)
         np.testing.assert_allclose(actual[[0, 3, 4]], 0., atol=1e-12)
 
@@ -445,12 +582,12 @@ class ExampleStartupTests(TestCase):
                 self.assertEqual(float(r["joint3_kd"]), 1.)
                 self.assertEqual(float(r["joint4_kd"]), 1.5)
         states = [c.kwargs for c in panel.publish.call_args_list if "state" in c.kwargs]
-        self.assertEqual([s["state"] for s in states], ["OFF", "OFF", "ON", "ON", "OFF"])
+        self.assertEqual([s["state"] for s in states], ["OFF", "OFF", "ON", "OFF", "OFF"])
         self.assertEqual(states[1]["values"], values)
         self.assertEqual(states[1]["active_d"], [0.] * 6)
         self.assertEqual(states[2]["active_d"], values[:6])
-        self.assertIn("停稳", states[3]["message"])
-        self.assertAlmostEqual(states[3]["torque"], .12)
+        self.assertIn("OFF", states[3]["message"])
+        self.assertEqual(states[3]["torque"], 0.)
         self.assertEqual(states[4]["torque"], 0.)
 
     def test_impedance_panel_first_on_anchors_at_current_pose(self):
@@ -485,6 +622,50 @@ class ExampleStartupTests(TestCase):
         self.assertEqual(float(rows[2]["joint_stiffness"]), ab.JOINT_STIFFNESS)
         np.testing.assert_allclose([float(r["peak_task_nm"]) for r in rows], 0., atol=1e-10)
 
+    def test_impedance_panel_switches_at_boundary_and_off_survives_return(self):
+        self.args.ui = self.args.joint_impedance = True
+        self.args.ui_torque_max = 1.5
+        self.args.start_on = False
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        self.q[1] = 0.
+        panel = Mock()
+        # Panel commands use the current frame. Position changes arrive next frame.
+        actions = iter([(None, -.42), ("on", -.48), ("off", .1), (None, .2), ("on", .2), (None, .2)])
+        requests = iter([1, 2, 3])
+
+        def read():
+            item = next(actions, None)
+            if item is None:
+                raise ConnectionError("closed")
+            action, next_j2 = item
+            if self.q[1] != np.deg2rad(next_j2):
+                self.q[0] += 2. * np.pi / 16384.
+            self.q[1] = np.deg2rad(next_j2)
+            return dict(action=action, id=next(requests)) if action else None
+
+        panel.read.side_effect = read
+        with patch.object(ab, "open_panel", return_value=nullcontext(panel)), \
+                patch.object(ab, "read_drag_command", return_value=None), patch.object(ab, "safe_home_after_drag"):
+            ab.run(*self.run_args)
+        with self.csv.open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([r["boundary_support"] for r in rows], list("011000"))
+        self.assertEqual([r["impedance_on"] for r in rows], list("010011"))
+        for i in (1, 4):
+            self.assertGreater(abs(float(rows[i]["joint2_speed_rad_s"])), .03)
+            self.assertAlmostEqual(float(rows[i]["position_error_mm"]), 0.)
+            self.assertAlmostEqual(float(rows[i]["orientation_error_deg"]), 0.)
+        self.assertAlmostEqual(float(rows[-1]["peak_task_nm"]), 0.)
+        states = [c.kwargs for c in panel.publish.call_args_list if "state" in c.kwargs]
+        self.assertEqual([(s["ack"], s["state"], s["boundary_axes"]) for s in states],
+                         [(0, "OFF", ()), (1, "ON", ("J2",)), (2, "OFF", ("J2",)),
+                          (2, "OFF", ()), (3, "ON", ())])
+        events = json.loads(self.csv.with_suffix(".home.json").read_text())["stream"]["mode_events"]
+        self.assertEqual([(e["source"], e["enabled"]) for e in events],
+                         [("startup", False), ("panel", True), ("panel", False),
+                          ("feedback", False), ("panel", True)])
+        np.testing.assert_allclose([e["q_deg"][1] for e in events], [0., -.42, -.48, .1, .2])
+
     def test_damping_panel_bounds_and_gain_ramp(self):
         initial = ab.initial_tuning(self.args)
         ceiling = ab.tuning_ceiling(initial, 1.5)
@@ -501,8 +682,8 @@ class ExampleStartupTests(TestCase):
         self.args.stiffness = ab.DEFAULT_STIFFNESS
         panel = Mock()
         toggle = {"action": "toggle_joints"}
-        events = iter([None, "move", dict(toggle, id=1), dict(toggle, id=2), *([None] * 55),
-                       dict(toggle, id=3), *([None] * 55)])
+        events = iter([None, "move", dict(toggle, id=1), dict(toggle, id=2), *([None] * 105),
+                       dict(toggle, id=3), *([None] * 105)])
 
         def read():
             event = next(events, "close")
@@ -523,13 +704,13 @@ class ExampleStartupTests(TestCase):
         k = np.array([float(row["joint_stiffness"]) for row in rows])
         self.assertEqual(k[1], ab.JOINT_STIFFNESS)  # Switch while moving is rejected.
         self.assertTrue(0 < k[2] < k[1])
-        self.assertEqual(k[57], 0.)
-        self.assertTrue(0 < k[58] < k[-1])
+        self.assertEqual(k[107], 0.)
+        self.assertTrue(0 < k[108] < k[-1])
         self.assertEqual(k[-1], ab.JOINT_STIFFNESS)
-        self.assertEqual(float(rows[57]["task_joint1_nm"]), 0.)
+        self.assertEqual(float(rows[107]["task_joint1_nm"]), 0.)
         self.assertAlmostEqual(float(rows[-1]["task_joint1_nm"]), -.01 * k[-1])
         self.assertGreater(float(rows[-1]["position_error_mm"]), 0.)
-        self.assertEqual(rows[-1]["position_error_mm"], rows[57]["position_error_mm"])
+        self.assertEqual(rows[-1]["position_error_mm"], rows[107]["position_error_mm"])
 
     def test_ui_edits_apply_at_rest_ramp_and_log_the_actual_settings(self):
         self.args.ui = self.args.joint_impedance = True
@@ -542,8 +723,8 @@ class ExampleStartupTests(TestCase):
         invalid = dict(apply, values=[*values[:15], self.args.ui_torque_max + .01])
         raise_limit = dict(apply, values=[*values[:15], 1.5])
         actions = iter([None, "move", dict(apply, id=1), dict(invalid, id=2),
-                        dict(apply, id=3), *([None] * 54), dict(raise_limit, id=4),
-                        *([None] * 54), dict(action="release", id=5)])
+                        dict(apply, id=3), *([None] * 104), dict(raise_limit, id=4),
+                        *([None] * 104), dict(action="release", id=5)])
 
         def read():
             action = next(actions, "close")
@@ -578,12 +759,33 @@ class ExampleStartupTests(TestCase):
         np.testing.assert_allclose(limits[:3], self.args.torque_limit)
         self.assertEqual(limits[3], .012)
         self.assertEqual(rows[3]["at_limit"], "1")
-        self.assertTrue(.012 < limits[65] < 1.5)
+        self.assertTrue(.012 < limits[115] < 1.5)
         self.assertAlmostEqual(limits[-1], 1.5)
         self.assertTrue(np.all(peaks <= limits + 1e-12))
         self.assertTrue(any(call.kwargs["values"][15] == .012 for call in panel.publish.call_args_list
                             if "values" in call.kwargs))
         self.assertTrue(any(call.kwargs.get("ack") == 3 for call in panel.publish.call_args_list))
+
+    def test_rs_edit_ignores_one_count_jitter_but_still_uses_unfiltered_velocity(self):
+        self.args.joint_impedance = True
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        tick = 2. * np.pi / 16384.
+        # One count per sample, first alternating at rest and then drifting.
+        steps = iter([(None, 1), ("mass", 0), ("fixed", 1), (None, 2), ("mass", 2), ("q", 2)])
+
+        def operator():
+            command, count = next(steps)
+            self.q[1] = self.initial[1] + count * tick
+            return command
+
+        with patch.object(ab, "read_drag_command", side_effect=operator), patch.object(ab, "safe_home_after_drag"):
+            ab.run(*self.run_args)
+        with self.csv.open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([r["damping_mode"] for r in rows], ["fixed", "mass", "fixed", "fixed", "fixed"])
+        for row in rows[1:]:
+            self.assertGreater(abs(float(row["joint2_speed_rad_s"])), .03)
+            self.assertGreater(float(row["peak_task_nm"]), 0.)
 
     def test_damping_comparison_keeps_reference_and_rejects_switch_in_motion(self):
         self.args.joint_impedance = True
@@ -608,6 +810,40 @@ class ExampleStartupTests(TestCase):
         self.assertNotEqual(rows[2]["damping_z"], rows[3]["damping_z"])
         self.assertEqual(float(rows[-1]["damping_z"]), 0.)
 
+    def test_ctrl_c_in_verified_gravity_ramp_finishes_batch_and_skips_drag(self):
+        previous = signal.getsignal(signal.SIGINT)
+        interrupts = []
+
+        def cancel(pos, vel, kp, kd, tau):
+            if self.poll_times and not interrupts:
+                interrupts.append(self.now)
+                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+            self.follow(2, pos, kp)
+
+        self.motors[2].send_mit.side_effect = cancel
+        with patch.object(ab, "hand_guide") as drag:
+            ab.run(*self.run_args)
+        self.assertEqual(len(interrupts), 1)
+        self.assertEqual(signal.getsignal(signal.SIGINT), previous)
+        drag.assert_not_called()
+        report = json.loads(self.csv.with_suffix(".home.json").read_text())
+        self.assertTrue(report["home_confirmed"])
+        self.assertNotIn("drag", report["stream"]["phases"])
+        self.assertIn("Ctrl+C", report["phase"])
+        self.assertEqual(len({m.send_mit.call_count for m in self.motors}), 1)
+        for motor in self.motors:
+            self.assertEqual(motor.send_mit.call_args.args[0], 0.)
+            motor.disable.assert_called_once()
+
+    def test_ctrl_c_during_partial_enable_cannot_run_home(self):
+        previous = signal.getsignal(signal.SIGINT)
+        self.motors[2].enable.side_effect = lambda: signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+        with patch.object(ab, "safe_home_after_drag") as home, self.assertRaises(KeyboardInterrupt):
+            ab.run(*self.run_args)
+        self.assertEqual(signal.getsignal(signal.SIGINT), previous)
+        self.motors[3].enable.assert_not_called()
+        home.assert_not_called()
+
     def test_ctrl_c_in_drag_returns_home_before_disabling(self):
         with patch.object(ab, "read_drag_command", side_effect=KeyboardInterrupt):
             ab.run(*self.run_args)
@@ -615,10 +851,10 @@ class ExampleStartupTests(TestCase):
             targets = [call.args[0] for call in motor.send_mit.call_args_list if call.args[2] > 0]
             self.assertAlmostEqual(targets[0], start)
             self.assertAlmostEqual(targets[-1], 0.)
-            self.assertLessEqual(np.max(np.abs(np.diff(targets))), .5 * ab.SAMPLE_PERIOD)
+            self.assertLessEqual(np.max(np.abs(np.diff(targets))), np.deg2rad(45) / ab.GUIDED_RATE_HZ)
             motor.disable.assert_called_once()
 
-    def test_normal_exit_holds_then_fades_gravity_and_gains_before_disable(self):
+    def test_normal_rs_exit_uses_fresh_zero_readback_without_the_dm_unload(self):
         samples = []
         joint = self.run_args[4][1]
         motor = self.motors[1]
@@ -630,17 +866,72 @@ class ExampleStartupTests(TestCase):
             ab.run(*self.run_args)
         samples = np.array(samples)
         hold = np.flatnonzero((samples[:, 1] == 0.) & (samples[:, 2] == joint.kp))
-        self.assertGreaterEqual(samples[hold[-1], 0] - samples[hold[0], 0], ab.HOME_SUPPORT_SECONDS)
-        fade = samples[hold[-1]:]
-        gain = fade[:, 2] / joint.kp
-        self.assertGreaterEqual(fade[-1, 0] - fade[0, 0], ab.UNLOAD_SECONDS - 1e-9)
-        self.assertTrue(np.all(np.diff(gain) <= 0.))
-        self.assertLessEqual(np.max(-np.diff(gain)), ab.SAMPLE_PERIOD / ab.UNLOAD_SECONDS + 1e-10)
-        self.assertGreater(abs(fade[0, 4]), .01)
-        np.testing.assert_allclose(fade[:, 4], gain * fade[0, 4], atol=1e-12)
-        np.testing.assert_allclose(fade[:, 3], gain * joint.kd)
-        np.testing.assert_array_equal(fade[-1, 2:], 0.)
+        self.assertGreater(samples[hold[-1], 0], samples[hold[0], 0])
+        self.assertLess(samples[-1, 0] - samples[hold[0], 0], .5)
+        np.testing.assert_allclose(samples[-1, 2:4], [joint.kp, joint.kd])
+        result = json.loads(self.csv.with_suffix(".home.json").read_text())
+        self.assertTrue(result["home_confirmed"] and result["home"]["zero_sent"])
+        self.assertEqual(result["home"]["reference_rad"], [0.] * 6)
+        self.assertEqual(result["home"]["tolerance_deg"], 1.)
+        self.assertEqual(result["home"]["rate_hz"], 250.)
+        self.assertAlmostEqual(result["home"]["mean_send_hz"], 250.)
         motor.disable.assert_called_once()
+
+    def test_rs_homing_checks_outgoing_steps_and_holds_on_a_blocked_step(self):
+        stream = self.open_stream_fixture()
+        guard = Mock()
+        guard.edge_clear.return_value = True
+        guard.step_contact.side_effect = [None, ("link2", "link5")]
+        model, joints = self.run_args[2], self.run_args[4]
+        home = ab._RSGuidedReturn(model, stream, joints, None, 250., guard)
+        issue = home.attempt()
+        self.assertIn("碰撞", issue)
+        self.assertFalse(home.plan.confirmed)
+        self.assertIsNone(home.plan.zero_sent)
+        self.assertIn("link2 / link5", issue)
+        blocked = guard.step_contact.call_args_list[-1].args[2]
+        sent = np.array([m.send_mit.call_args.args[0] for m in self.motors])
+        np.testing.assert_array_equal(sent, home.plan.reference)
+        self.assertFalse(np.array_equal(sent, blocked))
+        self.assertFalse(any(np.array_equal(c.args[2], self.zero) for c in guard.step_contact.call_args_list))
+        with patch.object(ab.b601_exit, "wait_for_retry") as retry:
+            home.recover()
+        retry.assert_called_once()
+        for motor in self.motors:
+            motor.disable.assert_not_called()
+
+    def test_j3_recorded_residual_does_not_block_damping_or_impedance_home(self):
+        self.q[2] = .012271846644580364
+        self.motors[2].send_mit.side_effect = None  # Stays at the recorded +0.703°.
+        for index, stiffness in enumerate((None, ab.DEFAULT_STIFFNESS)):
+            self.args.stiffness = stiffness
+            output = self.csv.with_name(f"guide{index}.csv")
+            with patch.object(ab, "read_drag_command", return_value="q"), \
+                    patch.object(ab.b601_exit, "wait_for_retry", side_effect=AssertionError("unexpected retry")):
+                ab.run(*self.run_args[:-1], output)
+            result = json.loads(output.with_suffix(".home.json").read_text())
+            self.assertTrue(result["home_confirmed"])
+            self.assertAlmostEqual(result["home"]["measured_rad"][2], self.q[2])
+            self.assertEqual(result["home"]["reference_rad"], [0.] * 6)
+
+    def test_j3_outside_one_degree_holds_until_explicit_retry(self):
+        self.q[2] = np.deg2rad(1.1)
+        self.motors[2].send_mit.side_effect = None
+
+        def resolve(service, **kwargs):
+            service()
+            self.motors[2].disable.assert_not_called()
+            self.assertAlmostEqual(self.motors[2].send_mit.call_args.args[0], self.q[2])
+            self.q[2] = np.deg2rad(1.)
+
+        with patch.object(ab, "read_drag_command", return_value="q"), \
+                patch.object(ab.b601_exit, "wait_for_retry", side_effect=resolve) as retry:
+            ab.run(*self.run_args)
+        retry.assert_called_once()
+        result = json.loads(self.csv.with_suffix(".home.json").read_text())
+        self.assertEqual(result["home_attempts"], 2)
+        self.assertIn("J3", result["home_issue"])
+        self.assertTrue(result["home_confirmed"])
 
     def test_unload_restores_support_if_arm_moves(self):
         model, joints = self.run_args[2], self.run_args[4]
@@ -656,20 +947,26 @@ class ExampleStartupTests(TestCase):
         self.assertEqual(gains[-1], 0.)
         self.assertGreater(self.now, 2 * ab.HOME_SUPPORT_SECONDS + ab.UNLOAD_SECONDS)
 
-    def test_impedance_accepts_one_delayed_position_reply_and_records_normal_exit(self):
+    def test_impedance_reuses_one_checked_command_when_frame_is_late(self):
         self.args.stiffness = ab.DEFAULT_STIFFNESS
-        delays = []
+        commands = iter([None, "q"])
 
-        def delayed_reply(param, host_id, timeout):
-            if timeout > 15 and not delays:
-                self.sleep(.022)
-                delays.append(timeout)
-            return self.q[1]
+        def one_cached_batch():
+            self.bus.poll_feedback_once.side_effect = self.publish_frame
 
-        self.motors[1].robstride_get_param_f32_host_id.side_effect = delayed_reply
-        with patch.object(ab, "read_drag_command", side_effect=[None, "q"]):
+        def operator():
+            command = next(commands)
+            if command is None:
+                self.bus.poll_feedback_once.side_effect = one_cached_batch
+            return command
+
+        with patch.object(ab, "read_drag_command", side_effect=operator):
             ab.run(*self.run_args)
-        self.assertEqual(delays, [30])
+        result = json.loads(self.csv.with_suffix(".home.json").read_text())
+        self.assertEqual(result["stream"]["cached_batches"], 1)
+        self.assertTrue(result["home_confirmed"])
+        for motor in self.motors:
+            self.assertEqual(motor.robstride_get_param_f32_host_id.call_count, 2)
         self.assertIn("回零：正常结束", self.csv.with_suffix(".exit.txt").read_text())
 
     def test_impedance_records_fault_and_disables_without_homing(self):
@@ -704,8 +1001,8 @@ class ExampleStartupTests(TestCase):
         def operator():
             command = next(commands)
             if command == "inject":
-                self.motors[4].robstride_get_param_f32_host_id.side_effect = iter(
-                    [2122307.25, self.q[4], np.nan, self.q[4], self.q[4]])
+                bad_frames = iter([2122307.25, self.q[4], np.nan, self.q[4], self.q[4]])
+                self.stream_positions[4] = lambda: next(bad_frames)
                 return None
             return command
 
@@ -720,12 +1017,12 @@ class ExampleStartupTests(TestCase):
             self.assertAlmostEqual(float(row["peak_task_nm"]), 0.)
             self.assertAlmostEqual(float(row["spin_rad_s"]), 0.)
 
-    def test_unconfirmed_position_fault_does_not_issue_a_new_command_or_home(self):
+    def test_unconfirmed_position_fault_only_repeats_last_verified_command_and_skips_home(self):
         self.args.stiffness = ab.DEFAULT_STIFFNESS
         sent_before = []
 
         def corrupt_reply():
-            self.motors[4].robstride_get_param_f32_host_id.side_effect = lambda *args: 2122307.25
+            self.stream_positions[4] = lambda: 2122307.25
             sent_before.extend(m.send_mit.call_count for m in self.motors)
 
         with patch.object(ab, "read_drag_command", side_effect=corrupt_reply), patch.object(ab, "safe_home_after_drag") as home:
@@ -733,7 +1030,9 @@ class ExampleStartupTests(TestCase):
                 ab.run(*self.run_args)
         home.assert_not_called()
         for motor, before in zip(self.motors, sent_before):
-            self.assertEqual(motor.send_mit.call_count, before + 1)  # Last valid cycle.
+            commands = motor.send_mit.call_args_list[before:]
+            self.assertGreaterEqual(len(commands), 2)
+            self.assertTrue(all(cmd.args == commands[0].args for cmd in commands))
             motor.disable.assert_called_once()
 
     def test_recheck_shares_the_original_feedback_deadline(self):
@@ -754,7 +1053,53 @@ class ExampleStartupTests(TestCase):
         self.assertLess(timeouts[1], timeouts[0])
         self.assertEqual(guard.previous_stamp, 0.)
 
-    def test_drag_crossings_keep_support_until_operator_rearms_or_quits(self):
+    def test_rs_boundary_brakes_both_directions_without_dropping_other_axes(self):
+        outside = np.array([1, 2, 3, 4])
+        q = np.array([.1, -.01, 1.01, -.01, 1.01, .1])
+        qd = np.array([0., -1., .25, .1, -.1, 0.])
+        task = np.array([-.2, -.15, .15, .2, -.2, .15])
+        ab.protect_drag_axes(task, outside, q, qd, np.zeros(6), .25, damping_only=False)
+        np.testing.assert_allclose(task, [-.2, .25, -.1, .2, -.2, .15])
+        task[1:3] = [-.2, .2]
+        ab.protect_drag_axes(task, outside, q, np.zeros(6), np.zeros(6), .25, damping_only=False)
+        np.testing.assert_allclose(task, [-.2, 0., 0., .2, -.2, .15])
+
+    def test_boundary_projection_keeps_pure_damping_dissipative(self):
+        # Returning J2 was absorbing power from the other axes. The outward
+        # component cannot be applied there, even if it would dissipate power.
+        task = np.array([.2, -.25, -.05, 0., 0., 0.])
+        qd = np.array([1., 1., 1., 0., 0., 0.])
+        q = np.array([.1, -.01, .2, .1, .1, .1])
+        ab.protect_drag_axes(task, np.array([1]), q, qd, np.zeros(6), .25, damping_only=True)
+        self.assertLessEqual(task @ qd, 1.e-12)
+        np.testing.assert_allclose(task, [.05, 0., -.05, 0., 0., 0.])
+
+    def test_rs_damping_stays_on_during_j2_crossing(self):
+        self.q[1] = 0.
+        angles = iter([-.42, -.48, .1, .2])
+
+        def move():
+            j2 = next(angles, None)
+            if j2 is None:
+                return "q"
+            self.q[2] += .001
+            self.q[1] = np.deg2rad(j2)
+
+        with patch.object(ab, "read_drag_command", side_effect=move), \
+                patch.object(ab.pin, "computeFrameJacobian", return_value=np.eye(6)), \
+                patch.object(ab, "safe_home_after_drag"):
+            ab.run(*self.run_args, gravity_fn=lambda q: np.zeros(6))
+        # A recheck adds a poll. Use the trace rather than poll indices.
+        with self.csv.open() as stream:
+            rows = list(csv.DictReader(stream))[-4:]
+        self.assertEqual([r["phase"] for r in rows], ["on", "boundary", "boundary", "on"])
+        for row in rows[1:]:
+            self.assertLess(float(row["joint3_command_ff_nm"]), 0.)
+        events = json.loads(self.csv.with_suffix(".home.json").read_text())["stream"]["mode_events"]
+        self.assertEqual([e["boundary_axes"] for e in events], [[], ["J2"], []])
+        self.assertTrue(all(e["enabled"] for e in events))
+
+    def test_drag_crossings_keep_impedance_and_original_reference(self):
         self.args.joint_impedance = True
         self.args.stiffness = ab.DEFAULT_STIFFNESS
         self.q[1] = np.deg2rad(.1)
@@ -776,11 +1121,17 @@ class ExampleStartupTests(TestCase):
             rows = list(csv.DictReader(stream))
         self.assertEqual([r["boundary_support"] for r in rows], list("011100"))
         self.assertEqual(rows[1]["position_recheck_joints"], "joint2,joint4")
-        self.assertEqual([r["impedance_on"] for r in rows], list("100001"))
+        self.assertEqual([r["impedance_on"] for r in rows], list("111111"))
         self.assertGreater(float(rows[2]["task_joint4_nm"]), 0.)
         self.assertLessEqual(float(rows[2]["peak_task_nm"]), self.args.torque_limit)
-        self.assertEqual(float(rows[3]["peak_task_nm"]), 0.)
-        self.assertEqual(float(rows[5]["position_error_mm"]), 0.)
+        # Even repeated ON commands at and after a crossing must not re-anchor.
+        self.assertGreater(float(rows[3]["orientation_error_deg"]), 0.)
+        self.assertAlmostEqual(float(rows[5]["orientation_error_deg"]), 1., places=5)
+        self.assertGreater(float(rows[5]["peak_task_nm"]), 0.)
+        events = json.loads(self.csv.with_suffix(".home.json").read_text())["stream"]["mode_events"]
+        changes = [event["boundary_axes"] for event in events if event["source"] == "feedback"]
+        self.assertEqual(changes, [["J2", "J4"], []])
+        self.assertTrue(all(event["enabled"] for event in events))
         np.testing.assert_allclose(self.q, 0., atol=1e-12)
         for motor in self.motors:
             motor.disable.assert_called_once()
@@ -809,20 +1160,37 @@ class ExampleStartupTests(TestCase):
         home.assert_called_once()
         np.testing.assert_allclose(self.q, 0., atol=1e-12)
 
-    def test_support_wait_rejects_stale_feedback(self):
-        self.q[1] = np.deg2rad(-1.1)
-        self.motors[0].get_state_snapshot.return_value.feedback_age_s = .3
-        with self.assertRaisesRegex(RuntimeError, "新鲜"):
-            ab.safe_home_after_drag(self.run_args[2], self.motors, self.run_args[4])
-        for motor in self.motors:
-            motor.send_mit.assert_not_called()
+    def test_return_cannot_reuse_stale_drag_feedback(self):
+        before = []
 
-    def test_second_interrupt_disables_without_retrying_home(self):
+        def stale(*args, **kwargs):
+            before.extend(m.send_mit.call_count for m in self.motors)
+            self.sleep(.3)
+
+        with patch.object(ab, "hand_guide", side_effect=stale), self.assertRaisesRegex(RuntimeError, "反馈已过期"):
+            ab.run(*self.run_args)
+        self.assertEqual(before, [m.send_mit.call_count for m in self.motors])
+        for motor in self.motors:
+            motor.disable.assert_called_once()
+
+    def test_second_interrupt_holds_until_manual_disable(self):
+        def disable(service, **kwargs):
+            service()
+            for motor in self.motors:
+                motor.disable.assert_not_called()
+                self.assertGreater(motor.send_mit.call_args.args[2], 0.)
+            raise ab.b601_exit.HomeUnconfirmed("已选择手动失能，回零未确认")
+
         with patch.object(ab, "hand_guide", side_effect=KeyboardInterrupt), \
-                patch.object(ab, "safe_home_after_drag", side_effect=KeyboardInterrupt) as home:
-            with self.assertRaises(KeyboardInterrupt):
+                patch.object(ab._RSGuidedReturn, "attempt", side_effect=KeyboardInterrupt) as home, \
+                patch.object(ab.b601_exit, "wait_for_retry", side_effect=disable) as prompt:
+            with self.assertRaisesRegex(ab.b601_exit.HomeUnconfirmed, "手动失能"):
                 ab.run(*self.run_args)
         home.assert_called_once()
+        prompt.assert_called_once()
+        result = json.loads(self.csv.with_suffix(".home.json").read_text())
+        self.assertFalse(result["home_confirmed"])
+        self.assertIn("Ctrl+C", result["home_issue"])
         for motor in self.motors:
             motor.disable.assert_called_once()
 
@@ -919,15 +1287,16 @@ class ExampleStartupTests(TestCase):
         self.assertGreater(float(rows[index]["time_s"]), 2.)
         self.assertAlmostEqual(float(rows[-1]["time_s"]) - float(rows[index]["time_s"]),
                                ab.STARTUP_TRACE_AFTER_S, delta=.021)
+        indices = [2, *self.write_indices[:len(rows) - 1]]
         for i, motor in enumerate(self.motors):
-            cmds = np.array([c.args for c in motor.send_mit.call_args_list[2:2 + len(rows)]])
+            cmds = np.array([motor.send_mit.call_args_list[j].args for j in indices])
             np.testing.assert_array_equal(cmds[:, 1:3], 0.)
             self.assertTrue(np.all(np.diff(cmds[:, 3]) >= -1.e-10))
             np.testing.assert_array_equal(cmds[index:, 3], ab.BASE_KD[i])
             if i in (2, 3):
                 np.testing.assert_allclose(cmds[:, 3], [float(r[f"joint{i+1}_kd"]) for r in rows])
                 np.testing.assert_allclose(cmds[:, 4], [float(r[f"joint{i+1}_command_ff_nm"]) for r in rows])
-        for r in rows:
+        for seq, r in enumerate(rows, 7):
             t = float(r["time_s"])
             fraction = min(t / ab.HOLD_SECONDS, 1.)
             self.assertAlmostEqual(float(r["gravity_fraction"]), fraction)
@@ -935,7 +1304,7 @@ class ExampleStartupTests(TestCase):
             self.assertAlmostEqual(float(r["joint4_command_ff_nm"]), fraction * gravity(q)[3])
             self.assertAlmostEqual(float(r["joint3_gravity_nm"]), fraction * gravity(q)[2])
             self.assertAlmostEqual(float(r["joint3_feedback_nm"]), 2.)
-            self.assertEqual(r["joint3_feedback_sequence"], "7")
+            self.assertEqual(int(r["joint3_feedback_sequence"]), seq)
             self.assertAlmostEqual(float(r["joint3_feedback_age_s"]), .001)
 
     def test_startup_latches_j3_drift_until_explicit_exit_without_free_drag(self):
@@ -984,10 +1353,30 @@ class ExampleStartupTests(TestCase):
         self.assertEqual(monitor.update(.76, q, True), "observe")
         self.assertEqual(monitor.update(.78, q, True), "handover")
 
-    def test_startup_out_of_range_still_disables_all(self):
-        self.motors[-1].enable.side_effect = lambda: self.q.__setitem__(3, 4.)
-        with self.assertRaisesRegex(RuntimeError, "实测位置超出限位.*joint4"):
+    def test_nonfinite_post_enable_sample_still_disables_all(self):
+        self.motors[-1].enable.side_effect = lambda: self.q.__setitem__(3, np.nan)
+        with self.assertRaisesRegex(RuntimeError, "joint4.*复读仍异常"):
             ab.run(*self.run_args)
+        for motor in self.motors:
+            motor.disable.assert_called_once()
+
+    def test_confirmed_encoder_jump_on_enable_still_disables_all(self):
+        self.motors[-1].enable.side_effect = lambda: self.q.__setitem__(3, 4.)
+        with patch.object(ab, "hand_guide") as drag, self.assertRaisesRegex(RuntimeError, "joint4.*复读仍异常"):
+            ab.run(*self.run_args)
+        drag.assert_not_called()
+        for motor in self.motors:
+            motor.disable.assert_called_once()
+
+    def test_confirmed_encoder_jump_during_ramp_still_disables_all(self):
+        def jump(dt):
+            self.sleep(dt)
+            self.q[3] = 4.
+
+        with patch.object(ab.time, "sleep", jump), patch.object(ab, "hand_guide") as drag, \
+                self.assertRaisesRegex(RuntimeError, "joint4.*复读仍异常"):
+            ab.run(*self.run_args)
+        drag.assert_not_called()
         for motor in self.motors:
             motor.disable.assert_called_once()
 
@@ -1029,11 +1418,50 @@ class ExampleStartupTests(TestCase):
         self.args.preflight = False
         with patch.object(ab, "read_drag_command", return_value="q"):
             ab.run(*self.run_args)
-        self.q[1] = np.deg2rad(-.201)
-        with self.assertRaisesRegex(RuntimeError, "joint2"):
-            ab.run(*self.run_args)
         for motor in self.motors:
             motor.enable.assert_called_once()
+
+    def test_rs_damping_accepts_negative_j2_at_preflight_and_handover(self):
+        self.q[1] = -.00456  # Recorded J2 reading at startup.
+        self.args.preflight = True
+        ab.run(*self.run_args)
+        for motor in self.motors:
+            motor.enable.assert_not_called()
+        self.args.preflight = False
+        with patch.object(ab, "read_drag_command", side_effect=[None, "q"]), \
+                patch.object(ab, "safe_home_after_drag"):
+            ab.run(*self.run_args)
+        with self.csv.open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(rows[-1]["phase"], "boundary")
+        self.assertAlmostEqual(float(rows[-1]["q_joint2_rad"]), -.00456)
+        for motor in self.motors:
+            motor.enable.assert_called_once()
+
+    def test_rs_impedance_never_pulls_outside_joint_to_projected_target(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        self.args.joint_impedance = True
+        self.q[1] = 0.
+
+        def finish_enable():
+            # Drive acknowledgements are separate from the first read deadline.
+            self.sleep(2 * ab.MAX_SAMPLE_SECONDS)
+            self.q[1] = -.00456
+
+        self.motors[-1].enable.side_effect = finish_enable
+        with patch.object(ab, "read_drag_command", side_effect=[None, "q"]), \
+                patch.object(ab, "safe_home_after_drag"):
+            ab.run(*self.run_args)
+        self.assertTrue(any(c.args[2] > 0. for c in self.motors[0].send_mit.call_args_list))
+        for cmd in self.motors[1].send_mit.call_args_list:
+            self.assertGreaterEqual(cmd.args[0], 0.)
+            self.assertEqual(cmd.args[2], 0.)
+        with self.csv.open() as stream:
+            row = next(csv.DictReader(stream))
+        self.assertEqual(row["boundary_support"], "1")
+        self.assertEqual(row["impedance_on"], "1")
+        self.assertAlmostEqual(float(row["peak_task_nm"]), 0.)
+        self.assertAlmostEqual(float(row["q_joint2_rad"]), -.00456)
 
     def test_joint2_braking_before_lower_stop(self):
         # Last successful real sample: 0.652 degrees and -73.6 deg/s.

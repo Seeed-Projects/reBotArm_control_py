@@ -78,3 +78,6 @@ def publish(model, source, output, env, *, hopcan=None, expected_digest=None):
     else:
         print("确认适用于本机后，可复制以下命令设为案例 11、12 的默认模型（会替换本机默认文件）")
         print(shlex.join(["install", "-Dm644", "--", str(target), str(LOCAL_RS_URDF)]))
+    print("案例 14 绕圈和 15 画矩形默认读取 calibration/rs/interactive.yaml 选定的辨识和调参文件。")
+    print("若要单独试用本次导出的模型和硬件增益，按 docs/b601_shapes_zh.md 核对后加以下参数。")
+    print(shlex.join(["--arm", "rs", "--identified-urdf", str(target)]))
