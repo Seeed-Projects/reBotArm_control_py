@@ -10,10 +10,14 @@ from threading import Thread, current_thread, main_thread
 import numpy as np
 
 from example import b601_exit
+from reBotArm_control_py.calibration.drive import TunedDrive
 from reBotArm_control_py.controllers.guided_home import GUIDED_RATE_HZ
 
 
 FEEDBACK_HZ = 100.
+JOINT_DAMPING = .08  # N·m·s/rad, nominal joint spring damping
+# One RS position count (2π / 16384), rounded up for float32 status frames.
+RS_COUNT_RAD = np.deg2rad(.022)
 _SEND_PERIOD = 1. / GUIDED_RATE_HZ
 _READ_PERIOD = 1. / FEEDBACK_HZ
 
@@ -60,6 +64,279 @@ class GuideSample:
     velocity: np.ndarray
     snapshots: list
     axis_stamps: np.ndarray
+
+
+@dataclass(frozen=True)
+class GuideEstimate:
+    """One feedback sample, shared by the impedance and compensation calculations."""
+    velocity: np.ndarray
+    ripple: np.ndarray
+    gain: np.ndarray  # Per-axis ON ramp, zero on axes under boundary protection.
+
+
+class RSImpedanceReturn:
+    """Extra impedance terms for the calibrated RS spring example, before task limiting."""
+
+    # Half-strength speeds, not operating limits. The recorded large returns
+    # reached 0.4–0.55 m/s, with little motion left below 0.05 m/s.
+    LINEAR_SPEED = .20  # m/s
+    JOINT_SPEED = 1.    # rad/s
+    CROSSING_S = .10
+    # Horizontal error times inward speed. At 100 mm and 0.15 m/s
+    # the additional vertical damping has half its horizontal weighting.
+    HORIZONTAL_CLOSING = .10 * .15  # m²/s
+    NEAR_POSITION = .025  # m
+    NEAR_ROTATION = .10   # rad
+    SETTLE_SPEED = .08    # rad/s
+    # The RS J3 sweep had a low-speed peak. Apply at most 30% of its
+    # *scaled* Coulomb term, with the trajectory model's velocity envelope.
+    J3_SLOW_BOOST = .30
+    STRIBECK_SPEED = .12  # rad/s
+    COUNT_SPEED = RS_COUNT_RAD * FEEDBACK_HZ
+    CSV_FIELDS = (*(f"return_damping_{axis}" for axis in "xyz"),
+                  *(f"return_damping_joint{i}" for i in range(1, 7)),
+                  "spring_trim_joint3_nm", "spring_trim_joint4_nm",
+                  "diagonal_damping_z", "diagonal_brake_z_n",
+                  "trim_relief_joint3_nm", "trim_relief_joint4_nm",
+                  "settle_brake_joint3_nm", "settle_brake_joint4_nm",
+                  "slow_friction_delta_joint3_nm", "slow_friction_delta_joint4_nm",
+                  "xy_lift_m_s2", "coupled_brake_z_n")
+
+    def __init__(self, friction_nm):
+        # Use the scaled Coulomb magnitudes to size the two spring curves
+        # and the low-speed brake. Sliding friction is calculated separately.
+        self.trim_peak = np.asarray(friction_nm[2:4], dtype=float)
+        self._width2 = (2. * self.trim_peak)**2
+        self.linear_d = np.zeros(3)
+        self.joint_d = np.zeros(6)
+        self.trim = np.zeros(6)
+        self.diagonal_d = 0.
+        self.diagonal_force = 0.
+        self.trim_relief = np.zeros(2)
+        self.settle_brake = np.zeros(2)
+        self._slow_fraction = np.zeros(2)
+        self.slow_delta = np.zeros(2)
+        self.xy_lift = self.coupled_force = 0.
+
+    @classmethod
+    def _weight(cls, error, velocity, half_speed):
+        # Error points toward the reference. Keep braking through a crossing,
+        # then fade it as travel away from the reference grows. Multiplying
+        # this nonnegative gain by -velocity always opposes that velocity.
+        away = np.minimum(np.sign(velocity) * error, 0.)
+        v2 = velocity * velocity
+        return v2 / (v2 + half_speed**2 + (away / cls.CROSSING_S)**2)
+
+    def clear(self):
+        self.linear_d.fill(0.)
+        self.joint_d.fill(0.)
+        self.trim.fill(0.)
+        self.diagonal_d = 0.
+        self.diagonal_force = 0.
+        self.trim_relief.fill(0.)
+        self.settle_brake.fill(0.)
+        self._slow_fraction.fill(0.)
+        self.slow_delta.fill(0.)
+        self.xy_lift = self.coupled_force = 0.
+
+    def _vertical_brake(self, tuning, damping, error, twist, z_mobility):
+        # In an oblique return the arm can still be closing rapidly in XY
+        # after passing the reference height. Keep this part independent of
+        # the Z error so it brakes the climb on both sides of that crossing.
+        closing = max(0., float(error[:2] @ twist[:2]))
+        up = max(0., float(twist[2]))
+        if not closing or not up or damping[2] <= 0.:
+            return
+        used = damping[2] + self.linear_d[2]
+        lateral = closing**2 / (closing**2 + self.HORIZONTAL_CLOSING**2)
+        weight = lateral * up**2 / (up**2 + self.LINEAR_SPEED**2)
+        self.diagonal_d = max(0., tuning.gains[2] - used) * weight
+        if z_mobility is not None and z_mobility[2] > 0.:
+            # Only oppose upward acceleration induced by the current XY
+            # wrench. The Z damper stays dissipative even past the crossing.
+            xy = tuning.stiffness[:2] * error[:2] - (damping[:2] + self.linear_d[:2]) * twist[:2]
+            self.xy_lift = max(0., float(z_mobility[:2] @ xy))
+            if self.xy_lift > 0.:
+                room = max(0., 2. * tuning.gains[2] - used - self.diagonal_d)
+                # Smoothly share the remaining headroom. No division by a
+                # small vertical mobility or inversion of a tool-space matrix.
+                extra = weight * room * self.xy_lift / (self.xy_lift + z_mobility[2] * room * up)
+                self.diagonal_d += extra
+                self.coupled_force = -extra * up
+        self.diagonal_force = -self.diagonal_d * up  # Diagnostic only, already in linear_d.
+        self.linear_d[2] += self.diagonal_d
+
+    def _settle(self, tuning, error, elastic, qd, joint_weight, estimate):
+        # Smoothly localize the adjustment around the original tool pose.
+        # No dwell timer, latched rest pose or delayed restoring increment.
+        distance2 = ((error[:3] @ error[:3]) / self.NEAR_POSITION**2
+                     + (error[3:] @ error[3:]) / self.NEAR_ROTATION**2)
+        near = 1. / (1. + distance2**2)
+        trim = self.trim[2:4]
+        # J3 and J4 can be several degrees off in opposite directions at
+        # nearly the right tool pose. Compare each unweighted spring torque
+        # with that joint's friction scale before winding down its pull.
+        a2 = self.trim_peak**2
+        gap2 = elastic**2
+        travel = np.divide(gap2, gap2 + a2, out=np.zeros(2), where=a2 > 0.)
+        arrival = near * (1. - travel)
+        # Relieve only the extra spring when the calibrated cogging command
+        # already pulls the same way. Keep the full trim if they oppose.
+        aligned = np.maximum(0., np.sign(trim) * estimate.ripple[2:4] * estimate.gain[2:4])
+        denom = a2 + aligned**2
+        np.divide(arrival * trim * aligned**2, denom, out=self.trim_relief, where=denom > 0.)
+        trim -= self.trim_relief
+
+        # Hand off from sliding assistance to braking continuously. The
+        # correction cannot start motion at rest or persist after a reversal.
+        v = estimate.velocity[2:4]
+        moving = v*v / (v*v + self.COUNT_SPEED**2)
+        inward = np.where(elastic * v > 0., travel * moving, 0.)
+        self._slow_fraction[:] = -arrival * (1. - moving)
+        self._slow_fraction[0] += self.J3_SLOW_BOOST * inward[0] * np.exp(-(v[0] / self.STRIBECK_SPEED)**2)
+        self._slow_fraction *= joint_weight
+
+        # The filtered speed is sign-aligned and bounded by the current
+        # encoder derivative. Convert drag to an equivalent gain on that
+        # derivative so the logged joint D includes the entire adjustment.
+        raw = qd[2:4]
+        u = v / self.SETTLE_SPEED
+        strength = near * (1. - inward) * joint_weight * min(1., tuning.joint_d / JOINT_DAMPING)
+        self.settle_brake[:] = -strength * estimate.gain[2:4] * self.trim_peak * u / (1. + u*u)
+        self.joint_d[2:4] += np.divide(-self.settle_brake, raw, out=np.zeros(2), where=raw != 0.)
+
+    def shape_friction(self, friction, restoring):
+        """Shape only admitted J3/J4 assistance, within the same restoring effort."""
+        axes = friction[2:4]
+        delta = self._slow_fraction * np.clip(axes, -self.trim_peak, self.trim_peak)
+        room = restoring[2:4]
+        self.slow_delta[:] = np.clip(axes + delta, -room, room) - axes
+        axes += self.slow_delta
+
+    def update(self, tuning, damping, error, twist, joint_error, qd, joint_weight, *,
+               mass, estimate=None, z_mobility=None):
+        self.clear()
+        if mass:
+            # Keep the existing cap on mass-based gains and leave orientation
+            # damping unchanged. The fixed mode retains its fixed gains.
+            d = damping[:3]
+            headroom = np.maximum(0., 2. * tuning.gains[:3] - d)
+            self.linear_d[:] = np.minimum(.5 * d, headroom) * self._weight(
+                error[:3], twist[:3], self.LINEAR_SPEED)
+            self._vertical_brake(tuning, damping, error, twist, z_mobility)
+            damping = damping.copy()
+            damping[:3] += self.linear_d
+
+        if joint_weight > 0.:
+            if mass:
+                self.joint_d[:] = joint_weight * tuning.joint_d * self._weight(
+                    joint_error, qd, self.JOINT_SPEED)
+            # Odd, memoryless spring. For linear spring torque s and peak a,
+            # s / (1 + (s / 2a)^2) peaks at |s|=2a and fades on large pulls.
+            # No integral buildup while held, no fixed bias at the reference.
+            s = tuning.joint_k * joint_error[2:4]
+            np.divide(s * self._width2, self._width2 + s*s,
+                      out=self.trim[2:4], where=self._width2 > 0.)
+            self.trim[2:4] *= joint_weight
+            if mass and estimate is not None:
+                self._settle(tuning, error, s, qd, joint_weight, estimate)
+        return damping
+
+    def csv_values(self):
+        return (*self.linear_d, *self.joint_d, *self.trim[2:4],
+                self.diagonal_d, self.diagonal_force, *self.trim_relief, *self.settle_brake,
+                *self.slow_delta, self.xy_lift, self.coupled_force)
+
+
+class RSGuideCompensation:
+    """Calibrated torque terms for the ON phase only, using the same six status frames."""
+
+    def __init__(self, dynamics, profile, *, tuned_impedance):
+        self.drive = TunedDrive(dynamics, profile)
+        self.cogging = any(np.any(scale) for scale in profile.ripple_scale)
+        self._friction_scale = np.asarray(profile.friction_scale)
+        friction_axes = (self._friction_scale > 0.) & ((dynamics.fc > 0.) | (dynamics.fv > 0.))
+        self.return_friction = bool(tuned_impedance and np.any(friction_axes))
+        self.rebound = RSImpedanceReturn(self._friction_scale * dynamics.fc) if tuned_impedance else None
+        self.ripple = np.zeros(6)
+        self.friction = np.zeros(6)
+        self.peak_ripple = np.zeros(6)
+        self.peak_friction = np.zeros(6)
+        self.off()
+
+    def off(self):
+        self._angle = None
+        self._engagement = 0.
+        self.ripple.fill(0.)
+        self.friction.fill(0.)
+        if self.rebound is not None:
+            self.rebound.clear()
+
+    def _velocity(self, frame):
+        # Differentiate a low-pass position for compensation only. A stationary
+        # encoder alternating between adjacent bins must not switch friction sign.
+        if self._angle is None:
+            self._angle = frame.q.copy()
+            self._stamps = frame.axis_stamps
+            return np.zeros(6)
+        dt = frame.axis_stamps - self._stamps
+        self._stamps = frame.axis_stamps
+        delta = frame.q - self._angle
+        interval = .018 + dt  # Backward Euler, 18 ms filter time constant.
+        self._angle += delta * dt / interval
+        velocity = (delta - np.clip(delta, -RS_COUNT_RAD, RS_COUNT_RAD)) / interval
+        # Don't carry a previous direction into the phase lead or friction
+        # when this axis has already stopped or reversed.
+        return np.clip(velocity, np.minimum(frame.velocity, 0.), np.maximum(frame.velocity, 0.))
+
+    def estimate(self, frame, now, dt, outside):
+        """Advance the velocity filter and phase lead exactly once per ON sample."""
+        if self._angle is not None:
+            self._engagement = min(1., self._engagement + dt / .10)
+        velocity = self._velocity(frame)
+        u = self._engagement
+        ripple = (self.drive.ripple_torque(frame.q, velocity, now - frame.axis_stamps)
+                  if self.cogging else np.zeros(6))
+        gain = np.full(6, u*u*(3. - 2.*u))
+        gain[outside] = 0.
+        return GuideEstimate(velocity, ripple, gain)
+
+    def apply(self, estimate, task, limit, *, spring=None):
+        """Add only the share that fits alongside the original bounded task.
+
+        The caller still applies the joint 2 brake and boundary projection.
+        """
+        self.ripple[:] = estimate.ripple
+        self.friction.fill(0.)
+        if self.return_friction and spring is not None:
+            # No planned velocity, acceleration lead or static kick in guidance.
+            # Assist motion toward the spring only while the damped task
+            # still requests torque in that direction.
+            friction = self._friction_scale * self.drive.dyn.friction(estimate.velocity)
+            toward = (spring * friction > 0.) & (task * friction > 0.)
+            restoring = np.minimum(np.abs(spring), np.abs(task))
+            self.friction[:] = np.where(toward, np.clip(friction, -restoring, restoring), 0.)
+            self.rebound.shape_friction(self.friction, restoring)
+        # Keep the UI ceiling and give the original task priority. Scale the
+        # two contributions together so the log accounts for the actual sum.
+        extra = self.ripple + self.friction
+        room = np.maximum(0., limit - np.sign(extra) * task)
+        scale = np.divide(room, np.abs(extra), out=np.ones(6), where=extra != 0.)
+        scale = np.minimum(estimate.gain, scale)
+        self.ripple *= scale
+        self.friction *= scale
+        if self.rebound is not None:
+            self.rebound.slow_delta *= scale[2:4]
+        task += self.ripple + self.friction
+        np.maximum(self.peak_ripple, np.abs(self.ripple), out=self.peak_ripple)
+        np.maximum(self.peak_friction, np.abs(self.friction), out=self.peak_friction)
+
+    def report(self):
+        report = {"cogging": self.cogging, "return_friction": self.return_friction,
+                  "peak_ripple_nm": self.peak_ripple.tolist(), "peak_friction_nm": self.peak_friction.tolist()}
+        if self.rebound is not None:
+            report["spring_trim_peak_nm_j3_j4"] = self.rebound.trim_peak.tolist()
+        return report
 
 
 class Cadence:

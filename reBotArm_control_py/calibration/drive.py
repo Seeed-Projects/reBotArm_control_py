@@ -122,13 +122,17 @@ class TunedDrive:
             phase = self.order*q
             model = self.offset + (self.cos*np.cos(phase) + self.sin*np.sin(phase)).sum(axis=0)
             self.guard.update(dt, v, a, tau-self.dyn.gravity(q), model, active)
+        # Keep cogging from stepping at takeover. Gravity remains active immediately.
+        u = self.engagement
+        self.ripple = u*u*(3.-2.*u) * self.guard.scale * self.ripple_torque(q, v, age)
+
+    def ripple_torque(self, q, v, age):
+        """Evaluate the calibrated field without advancing a trajectory or commanding gains."""
         rotor = q + v * (np.clip(age, 0., .02) + self.params[3])
         phase = self.order * rotor
         rolloff = 1. + (self.order*v / (2.*np.pi*26.))**4
         terms = (self.cos*np.cos(phase) + self.sin*np.sin(phase)) * self.params[5:] / rolloff
-        # Keep cogging from stepping at takeover. Gravity remains active immediately.
-        u = self.engagement
-        self.ripple = u*u*(3.-2.*u) * self.guard.scale * (self.offset*self.params[4] + terms.sum(axis=0))
+        return self.offset*self.params[4] + terms.sum(axis=0)
 
     def command(self, dt, group, q, v, a, *, terminal=False):
         self.engagement = min(1., self.engagement + dt/.10)

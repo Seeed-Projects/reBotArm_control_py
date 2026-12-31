@@ -16,6 +16,7 @@ from reBotArm_control_py.actuator import RebotArm
 from reBotArm_control_py.controllers import RebotArmEndPose
 
 from example import rs_hand_guidance as ab
+from example.rs_guidance_stream import GuideEstimate, GuideSample, RSImpedanceReturn
 
 
 class ExampleStartupTests(TestCase):
@@ -196,6 +197,391 @@ class ExampleStartupTests(TestCase):
 
     def test_damping_stream_rates_and_no_register_polling(self):
         self.check_rs_stream()
+
+    def guide_compensation(self, *, tuned_impedance):
+        joints = self.run_args[4]
+        profile = ab.MITProfile(
+            arm="rs", rate_hz=250., urdf_sha256="fixture", models=tuple(j.model for j in joints),
+            kp=(100.,)*6, kd=(5.,)*6, friction_scale=(.5,)*6,
+            ripple_scale=((1., .5), 0., 0., 0., 0., 0.), ripple_lead_s=(.005,)*6)
+        dynamics = SimpleNamespace(
+            ripple_terms=(((126., .20, 0.), (252., .04, 0.)),) + ((),)*5,
+            fc=np.full(6, .12), fv=np.zeros(6), friction=lambda v: .12 * np.tanh(v / .05))
+        return ab.RSGuideCompensation(dynamics, profile, tuned_impedance=tuned_impedance)
+
+    def test_damping_cogging_ramp_original_task_priority_and_off(self):
+        compensation = self.guide_compensation(tuned_impedance=False)
+        self.assertIsNone(compensation.rebound)
+        for t, expected in ((0., 0.), (.05, .11), (.10, .20)):
+            frame = GuideSample(np.zeros(6), t, np.zeros(6), [], np.full(6, t))
+            task = np.full(6, .05)
+            compensation.apply(compensation.estimate(frame, t, .05, []), task, .25)
+            self.assertAlmostEqual(compensation.ripple[0], expected)
+            self.assertAlmostEqual(task[0], .05 + expected)
+            np.testing.assert_array_equal(task[1:], .05)
+            np.testing.assert_array_equal(compensation.friction, 0.)
+        compensation.off()
+        np.testing.assert_array_equal(compensation.ripple, 0.)
+        self.assertAlmostEqual(compensation.report()["peak_ripple_nm"][0], .20)
+
+    def test_friction_only_assists_return_and_ignores_a_single_encoder_count(self):
+        compensation = self.guide_compensation(tuned_impedance=True)
+        spring = np.array([1., 1., -1., 1., 1., 0.])
+        task = np.array([.4, .4, -.4, -.4, .4, .4])
+        for i in range(12):
+            t = .01 * i
+            q = np.full(6, (i % 2) * 2*np.pi/16384)
+            frame = GuideSample(q, t, np.full(6, .04 if i % 2 else -.04), [], np.full(6, t))
+            compensation.apply(compensation.estimate(frame, t, .01, [0]), task.copy(), 1.5, spring=spring)
+            np.testing.assert_array_equal(compensation.friction, 0.)
+        for t, speed in ((.12, .2), (.13, 0.), (.14, -.2)):
+            frame = GuideSample(np.full(6, .002), t, np.full(6, speed), [], np.full(6, t))
+            compensation.apply(compensation.estimate(frame, t, .01, [0]), task.copy(), 1.5, spring=spring)
+            self.assertEqual(compensation.ripple[0], 0.)
+            if speed > 0.:
+                f = compensation.friction[1]
+                self.assertGreater(f, 0.)
+                self.assertLessEqual(f, .5 * .12)
+                np.testing.assert_array_equal(compensation.friction, [0., f, 0., 0., f, 0.])
+            else:
+                np.testing.assert_array_equal(compensation.friction, 0.)
+
+    def test_return_damping_survives_crossing_without_changing_fixed_or_rotation_gains(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        tuning = ab.initial_tuning(self.args)
+        gains = np.array([8., 15., 4., .2, .3, .4])
+        response = self.guide_compensation(tuned_impedance=True).rebound
+        velocity = np.array([.4, -.4, .3, 0., 0., 0.])
+        joints = np.array([3., -1., 0., 0., 3., 0.])
+        near = response.update(tuning, gains, velocity, velocity, joints, joints, 1., mass=True)
+        self.assertTrue(np.all(near[:3] > gains[:3]))
+        self.assertTrue(np.all(near <= 2. * tuning.gains))
+        np.testing.assert_array_equal(near[3:], gains[3:])
+        self.assertLess(np.dot(velocity, -(near - gains)*velocity), 0.)
+        self.assertLess(np.dot(joints, -response.joint_d*joints), 0.)
+        zero = np.zeros(6)
+        # Cross the reference height while still closing horizontally.
+        level = velocity.copy()
+        level[2] = 0.
+        crossing = response.update(tuning, gains, level, velocity, zero, joints, 1., mass=True)
+        np.testing.assert_array_equal(crossing, near)
+        away = response.update(tuning, gains, -velocity, velocity, -joints, joints, 1., mass=True)
+        self.assertTrue(np.all(away[:3] < near[:3]))
+        tool_only = response.update(tuning, gains, velocity, velocity, joints, joints, 0., mass=True)
+        np.testing.assert_array_equal(tool_only, near)
+        np.testing.assert_array_equal(response.joint_d, 0.)
+        fixed = response.update(tuning, gains, velocity, velocity, joints, joints, 1., mass=False)
+        np.testing.assert_array_equal(fixed, gains)
+        np.testing.assert_array_equal(response.joint_d, 0.)
+        np.testing.assert_array_equal(gains, [8., 15., 4., .2, .3, .4])
+
+    def test_diagonal_brake_only_increases_vertical_damping_on_an_upward_return(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        tuning = ab.initial_tuning(self.args)
+        response = self.guide_compensation(tuned_impedance=True).rebound
+        zero = np.zeros(6)
+        gains = np.array([4., 4., 4., .2, .3, .4])
+
+        def vertical(vx, vz, height=0., mass=True):
+            error = np.array([-.10, 0., height, 0., 0., 0.])
+            twist = np.array([vx, 0., vz, 0., 0., 0.])
+            result = response.update(tuning, gains, error, twist, zero, zero, 0., mass=mass)
+            np.testing.assert_array_equal(result[3:], gains[3:])
+            self.assertLessEqual(result[2], 2. * tuning.gains[2])
+            return result[2], response.diagonal_d
+
+        total, extra = vertical(-.15, .20)
+        self.assertAlmostEqual(extra, .75)
+        self.assertAlmostEqual(total, 5.75)
+        self.assertAlmostEqual(response.diagonal_force, -.15)
+        self.assertGreater(vertical(-.15, .20, -.06)[1], 0.)
+        self.assertEqual(vertical(.15, .20)[1], 0.)
+        self.assertEqual(vertical(0., .20)[1], 0.)
+        self.assertEqual(vertical(-.15, -.20)[1], 0.)
+        self.assertEqual(response.diagonal_force, 0.)
+        self.assertEqual(vertical(-.15, 0.)[1], 0.)
+        self.assertEqual(vertical(-.15, .20, mass=False), (4., 0.))
+        gains[2] = 0.
+        self.assertEqual(vertical(-.15, .20), (0., 0.))
+
+    def test_diagonal_brake_uses_only_upward_xy_coupling_within_existing_gain_caps(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        tuning = ab.initial_tuning(self.args)
+        response = self.guide_compensation(tuned_impedance=True).rebound
+        zero = np.zeros(6)
+        gains = np.array([4., 4., 4., .2, .3, .4])
+        error = np.array([-.1, 0., -.04, 0., 0., 0.])
+
+        def update(row, vx=-.15, vz=.20, mass=True):
+            twist = np.array([vx, 0., vz, 0., 0., 0.])
+            return response.update(tuning, gains, error, twist, zero, zero, 0.,
+                                   mass=mass, z_mobility=np.asarray(row))
+
+        baseline = update([0., 0., 1.])
+        upward = update([-.5, 0., 1.])
+        self.assertGreater(response.xy_lift, 0.)
+        self.assertGreater(upward[2], baseline[2])
+        self.assertAlmostEqual(response.coupled_force, -.2 * (upward[2] - baseline[2]))
+        self.assertLessEqual(-response.coupled_force, response.xy_lift)
+        np.testing.assert_array_equal(upward[[0, 1, 3, 4, 5]], baseline[[0, 1, 3, 4, 5]])
+        np.testing.assert_array_equal(update([.5, 0., 1.]), baseline)
+        np.testing.assert_array_equal(update([0., 0., 0.]), baseline)
+        self.assertLessEqual(update([-.000001, 0., 1.e-12])[2], 2. * tuning.gains[2])
+        for kwargs in (dict(vx=.15), dict(vz=-.2), dict(vz=0.), dict(mass=False)):
+            update([-.5, 0., 1.], **kwargs)
+            self.assertEqual(response.coupled_force, 0.)
+            self.assertEqual(response.diagonal_d, 0.)
+
+    def test_settling_shares_ripple_and_velocity_without_a_latched_rest_pose(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        tuning = ab.initial_tuning(self.args)
+        compensation = self.guide_compensation(tuned_impedance=True)
+        response = compensation.rebound
+        zero = np.zeros(6)
+        joint_error = np.array([0., 0., .06, -.06, 0., 0.])
+        ripple = np.array([0., 0., .12, .12, 0., 0.])
+        velocity = np.array([0., 0., .08, -.08, 0., 0.])
+
+        def update(rate, weight=1., mass=True, pose=zero):
+            estimate = GuideEstimate(rate, ripple, np.ones(6))
+            response.update(tuning, tuning.gains, pose, zero, joint_error, rate, weight,
+                            mass=mass, estimate=estimate)
+            return estimate
+
+        estimate = update(velocity)
+        # The tool is centered but both joint springs still request twice
+        # their friction scale. Only 1/5 of the original relief applies.
+        np.testing.assert_allclose(response.trim[2:4], [.0504, -.06])
+        np.testing.assert_allclose(response.trim_relief, [.0096, 0.])
+        self.assertTrue(np.all(np.abs(response.settle_brake) < .03))
+        self.assertLess(response.settle_brake[0], 0.)
+        self.assertGreater(response.settle_brake[1], 0.)
+        self.assertTrue(np.all(response.settle_brake * velocity[2:4] <= 0.))
+        task = joint_error.copy()
+        compensation.apply(estimate, task, 1.5, spring=joint_error)
+        np.testing.assert_array_equal(compensation.ripple, ripple)
+        self.assertGreater(compensation.friction[2], 0.)
+        self.assertLess(compensation.friction[3], 0.)
+        np.testing.assert_allclose(task, joint_error + ripple + compensation.friction)
+        update(zero)
+        np.testing.assert_array_equal(response.settle_brake, 0.)
+        first = response.trim.copy()
+        update(zero)
+        np.testing.assert_array_equal(response.trim, first)
+        update(velocity, pose=np.array([.2, 0., 0., 0., 0., 0.]))
+        self.assertLess(np.max(np.abs(response.settle_brake)), .0001)
+        update(velocity, mass=False)
+        np.testing.assert_array_equal(response.settle_brake, 0.)
+        np.testing.assert_allclose(response.trim[2:4], [.06, -.06])
+        update(velocity, weight=0.)
+        np.testing.assert_array_equal(response.trim, 0.)
+        np.testing.assert_array_equal(response.joint_d, 0.)
+        update(velocity)
+        compensation.off()
+        np.testing.assert_array_equal(response.csv_values(), 0.)
+
+    def test_slow_assist_only_boosts_inward_j3_and_fades_at_both_joint_targets(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        tuning = ab.initial_tuning(self.args)
+        compensation = self.guide_compensation(tuned_impedance=True)
+        response = compensation.rebound
+        zero = np.zeros(6)
+
+        def sample(gap, speed, *, weight=1., mass=True, gain=1.):
+            errors = np.array([0., 0., gap, -gap, 0., 0.])
+            velocity = np.array([0., 0., speed, -speed, 0., 0.])
+            estimate = GuideEstimate(velocity, zero, np.full(6, gain))
+            response.update(tuning, tuning.gains, zero, zero, errors, velocity, weight,
+                            mass=mass, estimate=estimate)
+            spring = np.sign(errors) * .2
+            task = spring.copy()
+            compensation.apply(estimate, task, 1.5, spring=spring)
+            np.testing.assert_allclose(task, spring + compensation.friction)
+            return compensation.friction[2:4].copy()
+
+        nominal = .06 * np.tanh(.06 / .05)
+        assisted = sample(.14, .06)
+        self.assertGreater(assisted[0], nominal)
+        self.assertLessEqual(assisted[0], nominal + .30 * .06)
+        self.assertLessEqual(abs(assisted[1]), nominal)
+        np.testing.assert_allclose(assisted - response.slow_delta, [nominal, -nominal])
+        np.testing.assert_allclose(sample(-.14, -.06), -assisted)
+        np.testing.assert_allclose(sample(.14, .06, weight=.5), (assisted + [nominal, -nominal]) / 2.)
+        for kwargs in (dict(weight=0.), dict(mass=False)):
+            np.testing.assert_allclose(sample(.14, .06, **kwargs), [nominal, -nominal])
+            np.testing.assert_array_equal(response.slow_delta, 0.)
+        self.assertLessEqual(sample(.14, .6)[0], .06)
+        for speed in (-.06, 0.):
+            np.testing.assert_array_equal(sample(.14, speed), 0.)
+            np.testing.assert_array_equal(response.slow_delta, 0.)
+        np.testing.assert_array_equal(sample(.14, .06, gain=0.), 0.)
+        np.testing.assert_array_equal(response.slow_delta, 0.)
+        near = sample(.002, .012)
+        self.assertTrue(np.all(np.abs(near) < .06 * np.tanh(.012 / .05)))
+        self.assertTrue(np.all(np.abs(near) > 0.))
+        # No recovery timer, accumulated bias or previous direction at rest.
+        for _ in range(3):
+            np.testing.assert_array_equal(sample(.002, 0.), 0.)
+            np.testing.assert_array_equal(response.settle_brake, 0.)
+        np.testing.assert_allclose(sample(.14, .06), assisted)
+        compensation.off()
+        np.testing.assert_array_equal(response.csv_values(), 0.)
+
+    def test_low_speed_delta_shares_the_actual_cogging_and_friction_budget(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        tuning = ab.initial_tuning(self.args)
+        compensation = self.guide_compensation(tuned_impedance=True)
+        response = compensation.rebound
+        zero = np.zeros(6)
+        j3 = np.eye(6)[2]
+        sample = GuideEstimate(.06 * j3, .1 * j3, np.ones(6))
+        response.update(tuning, tuning.gains, zero, zero, .14 * j3, sample.velocity,
+                        1., mass=True, estimate=sample)
+        # Both terms want positive torque, but only .01 N·m remains.
+        task = .19 * j3
+        compensation.apply(sample, task, .20, spring=.28 * j3)
+        np.testing.assert_allclose(task, .20 * j3)
+        scale = compensation.ripple[2] / .1
+        self.assertTrue(0. < scale < 1.)
+        fields = dict(zip(response.CSV_FIELDS, response.csv_values(), strict=True))
+        extra = fields["slow_friction_delta_joint3_nm"]
+        self.assertGreater(extra, 0.)
+        self.assertAlmostEqual(compensation.friction[2] - extra, scale * .06 * np.tanh(.06 / .05))
+        # A small restoring request already consumed by ordinary friction
+        # must not gain torque from the low-speed correction.
+        task = .01 * j3
+        compensation.apply(sample, task, .20, spring=.28 * j3)
+        self.assertAlmostEqual(compensation.friction[2], .01)
+        self.assertEqual(response.slow_delta[0], 0.)
+
+    def test_guide_estimate_masks_unavailable_cogging_and_settling_terms_per_axis(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        tuning = ab.initial_tuning(self.args)
+        compensation = self.guide_compensation(tuned_impedance=True)
+        response = compensation.rebound
+        zero = np.zeros(6)
+        motion = np.array([0., 0., .08, .08, 0., 0.])
+        error = np.array([0., 0., .06, .06, 0., 0.])
+        frame = GuideSample(zero, 0., zero, [], zero)
+        first = compensation.estimate(frame, 0., .01, [])
+        np.testing.assert_array_equal(first.gain, 0.)
+        frame = GuideSample(.1 * motion, .1, motion, [], np.full(6, .1))
+        with patch.object(compensation.drive, "ripple_torque", return_value=error.copy()) as ripple:
+            sample = compensation.estimate(frame, .1, .1, [2])
+            response.update(tuning, tuning.gains, zero, zero, error, motion, 1., mass=True, estimate=sample)
+            task = error.copy()
+            compensation.apply(sample, task, 1.5, spring=error)
+        ripple.assert_called_once()
+        self.assertAlmostEqual(response.trim[2], .06)
+        self.assertAlmostEqual(response.trim[3], .054)
+        self.assertEqual(response.settle_brake[0], 0.)
+        self.assertLess(response.settle_brake[1], 0.)
+        self.assertEqual(task[2], error[2])
+        self.assertGreater(task[3], error[3])
+        fields = dict(zip(response.CSV_FIELDS, response.csv_values(), strict=True))
+        self.assertAlmostEqual(fields["trim_relief_joint4_nm"], .006)
+        self.assertEqual(fields["settle_brake_joint4_nm"], response.settle_brake[1])
+
+    def test_local_spring_is_odd_bounded_and_follows_the_joint_switch(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        tuning = ab.initial_tuning(self.args)
+        response = self.guide_compensation(tuned_impedance=True).rebound
+        zero = np.zeros(6)
+
+        def trim(delta, weight=1.):
+            response.update(tuning, tuning.gains, zero, zero, delta, zero, weight, mass=True)
+            return response.trim.copy()
+
+        error = np.array([.1, -.1, .06, -.06, .2, -.2])
+        peak = trim(error)
+        np.testing.assert_allclose(peak, [0., 0., .06, -.06, 0., 0.])
+        np.testing.assert_allclose(trim(-error), -peak)
+        np.testing.assert_allclose(trim(error, .5), .5 * peak)
+        self.assertTrue(np.all(abs(trim(10. * error)[2:4]) < abs(peak[2:4])))
+        response.update(tuning, tuning.gains, zero, zero, error, zero, 1., mass=False)
+        np.testing.assert_allclose(response.trim, peak)
+        np.testing.assert_array_equal(trim(error, 0.), zero)
+        np.testing.assert_array_equal(trim(zero), zero)
+        response = RSImpedanceReturn(zero)
+        np.testing.assert_array_equal(trim(error), zero)
+        self.assertTrue(np.isfinite(response.csv_values()).all())
+
+    def test_tuned_impedance_logs_return_without_changing_gravity_or_recapture(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        self.args.joint_impedance = True
+        self.args.torque_limit = 1.5
+        compensation = self.guide_compensation(tuned_impedance=True)
+        events = iter([(None, .015), *[(None, 0.)]*12, ("release", -.001), (None, 0.),
+                       ("off", 0.), ("on", 0.), ("q", 0.)])
+
+        def operator():
+            command, delta = next(events)
+            self.q[4] += delta
+            return command
+
+        with patch.object(ab.pin, "computeFrameJacobian", return_value=np.zeros((6, 6))), \
+                patch.object(ab, "read_drag_command", side_effect=operator):
+            ab.run(*self.run_args, compensation=compensation)
+        with self.csv.open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertNotEqual(float(rows[-4]["ripple_joint1_nm"]), 0.)
+        self.assertEqual(rows[-4]["release_mark"], "1")
+        returning = rows[-3]
+        friction = float(returning["friction_joint5_nm"])
+        self.assertLess(friction, 0.)
+        expected_gravity = ab.checked_feedforward(
+            self.run_args[2], self.run_args[2].createData(),
+            ab.pad_q_for_model(self.run_args[2], self.initial + [0., 0., 0., 0., .014, 0.]), np.zeros(6))
+        np.testing.assert_allclose([float(returning[f"gravity_joint{i}_nm"]) for i in range(1, 7)],
+                                   expected_gravity, atol=1.e-12)
+        original = -.014 * ab.JOINT_STIFFNESS + .1 * ab.JOINT_DAMPING
+        self.assertAlmostEqual(float(returning["task_joint5_nm"]), original + friction)
+        for row in rows[-2:]:
+            self.assertEqual(float(row["ripple_joint1_nm"]), 0.)
+            self.assertEqual(float(row["friction_joint5_nm"]), 0.)
+            self.assertNotIn(None, row)
+            self.assertTrue(all(float(row[k]) == 0. for k in RSImpedanceReturn.CSV_FIELDS))
+        self.assertEqual([r["impedance_on"] for r in rows[-2:]], ["0", "1"])
+        self.assertAlmostEqual(float(rows[-1]["position_error_mm"]), 0.)
+        report = json.loads(self.csv.with_suffix(".home.json").read_text())
+        self.assertTrue(report["home_confirmed"])
+        self.assertGreater(report["guidance_compensation"]["peak_friction_nm"][4], 0.)
+
+    def test_mass_return_applies_joint_trim_and_damping_and_resets_both(self):
+        self.args.stiffness = ab.DEFAULT_STIFFNESS
+        self.args.joint_impedance = True
+        self.args.damping_mode = "mass"
+        self.args.torque_limit = 1.5
+        compensation = self.guide_compensation(tuned_impedance=True)
+        # The new angle is observed on the next poll. Hold for one sample at
+        # the maximum trim, then move back by 0.001 rad in 10 ms.
+        events = iter([*[(None, .01)]*6, (None, 0.), (None, -.001),
+                       (None, 0.), ("off", 0.), ("on", 0.), ("q", 0.)])
+
+        def operator():
+            command, delta = next(events)
+            self.q[2] += delta
+            self.q[3] -= delta
+            return command
+
+        with patch.object(ab.pin, "computeFrameJacobian", return_value=np.zeros((6, 6))), \
+                patch.object(ab, "read_drag_command", side_effect=operator), patch.object(ab, "safe_home_after_drag"):
+            ab.run(*self.run_args, compensation=compensation)
+        with self.csv.open() as stream:
+            rows = list(csv.DictReader(stream))
+        held, returning, off, recaptured = rows[-4:]
+        for j, sign in ((3, -1.), (4, 1.)):
+            self.assertAlmostEqual(float(held[f"spring_trim_joint{j}_nm"]), sign * .06)
+            self.assertAlmostEqual(float(held[f"task_joint{j}_nm"]), sign * .18)
+            self.assertEqual(float(held[f"return_damping_joint{j}"]), 0.)
+            extra_d = float(returning[f"return_damping_joint{j}"])
+            self.assertGreater(extra_d, 0.)
+            elastic = sign * .059 * ab.JOINT_STIFFNESS + float(returning[f"spring_trim_joint{j}_nm"])
+            drag = sign * .1 * (ab.JOINT_DAMPING + extra_d)
+            friction = float(returning[f"friction_joint{j}_nm"])
+            self.assertAlmostEqual(float(returning[f"task_joint{j}_nm"]), elastic - drag + friction)
+        for row in (off, recaptured):
+            self.assertTrue(all(float(row[k]) == 0. for k in RSImpedanceReturn.CSV_FIELDS))
 
     def test_impedance_stream_rates_and_csv_per_feedback(self):
         self.args.stiffness = ab.DEFAULT_STIFFNESS

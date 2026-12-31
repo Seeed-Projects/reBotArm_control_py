@@ -308,8 +308,12 @@ def window(channel):
                           f"{control.zh} {s['state']}\n{axes} 边界保护"))
         elif active:
             damping = tr("fixed", "固定") if s["mode"] == "fixed" else tr("mass-based", "等效质量")
-            status.set(tr(f"{control.en} ON\nGravity compensation + {damping} damping",
-                          f"{control.zh} ON\n重力补偿 + {damping}阻尼"))
+            title = tr(control.en, control.zh) + " ON"
+            if s.get("cogging"):
+                title += tr(" · Cogging", " · 齿槽补偿")
+            if s.get("return_friction"):
+                title += tr(" · Return friction", " · 回弹摩擦补偿")
+            status.set(title + "\n" + tr(f"Gravity compensation + {damping} damping", f"重力补偿 + {damping}阻尼"))
         elif s.get("resume_damping"):
             status.set(tr("Boundary damping\nDamping resumes on return within limits",
                           "越界支撑与边界阻尼\n回到范围后立即恢复末端阻尼"))
@@ -339,8 +343,14 @@ def window(channel):
             summary.append(f"{tr('Damping ratio', '等效质量阻尼比')} {p[12]:.3g}")
         if config["joint_toggle"]:
             weight = s["joint_weight"]
-            summary[-1] += (f"    {tr('Active joint stiffness', '生效关节刚度')} {p[13]*weight:.3g}"
-                            f"    {tr('Joint damping', '关节阻尼')} {p[14]*weight:.3g}")
+            extra_d = s.get("return_joint_d_peak")
+            if extra_d is None:
+                summary[-1] += (f"    {tr('Active joint stiffness', '生效关节刚度')} {p[13]*weight:.3g}"
+                                f"    {tr('Joint damping', '关节阻尼')} {p[14]*weight:.3g}")
+            else:
+                summary[-1] += (f"    {tr('Joint base K', '关节基础刚度')} {p[13]*weight:.3g}"
+                                f"    {tr('Base D', '基础阻尼')} {p[14]*weight:.3g}"
+                                f"    {tr('Max extra D', '最大附加阻尼')} {extra_d:.3f}")
         live.set("\n".join(summary))
 
     def translate():
