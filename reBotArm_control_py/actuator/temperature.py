@@ -40,11 +40,12 @@ class TemperatureProtection:
     HOME_MAX_AGE_S = .15
     HOME_SETTLE_S = .30
 
-    def __init__(self, joints, motors, limits, stop_loop=None):
+    def __init__(self, joints, motors, limits, stop_loop=None, *, stationary=False):
         self.joints = {j.name: j for j in joints if j.vendor in ("damiao", "robstride")}
         self.motors = motors
         self.limits = limits
         self.stop_loop = stop_loop
+        self.stationary = stationary
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.home_done = threading.Event()
@@ -229,7 +230,7 @@ class TemperatureProtection:
         """Check alarm and return thresholds independently for each drive."""
         alarm = temp >= self.limits.alarm_c
         return_zero = temp >= self.limits.return_zero_c
-        if self.joints[name].vendor != "robstride":
+        if self.joints[name].vendor != "robstride" or self.stationary:
             return alarm, return_zero
         if not alarm:
             self._streaks.pop(name, None)
@@ -273,6 +274,11 @@ class TemperatureProtection:
         if returning and not self.reason:
             hot = max(returning, key=temperatures.get)
             reason = f"{hot} {temperatures[hot]:.1f}°C"
+            if self.stationary:
+                # A mechanically supported arm must not drive into its fixture.
+                self._trip(f"{reason}，静态诊断过温失能")
+                self._disable()
+                return
             self._trip(f"{reason}，温度保护回零")
             self._begin_return(states)
             return

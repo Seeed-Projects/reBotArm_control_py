@@ -3,6 +3,7 @@
 提供 SE(3) 测地线轨迹采样与 CLIK 关节空间跟踪。
 """
 
+from .smooth import MotionLimits
 from .sampler import (
     TrajProfile,
     TrajPlanParams,
@@ -22,7 +23,10 @@ from .trajectory_planner import (
     compute_traj_stats,
 )
 
+CLIKParams = IKParams
+
 __all__ = [
+    "MotionLimits",
     # 采样器
     "TrajProfile",
     "TrajPlanParams",

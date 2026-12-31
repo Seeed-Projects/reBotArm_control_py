@@ -9,6 +9,7 @@ import numpy as np
 import pinocchio as pin
 
 from .identified_rs import DEFAULT_RS_IDENTIFICATION
+from .legacy_rs import regression_model
 
 
 # The 121-pose fit adds nine folded poses to the original 112. Each fit
@@ -36,6 +37,7 @@ def _bind(model, fit):
     columns = 10 * (indices // 4) + indices % 4
     weights = fit["pi_hat"][:len(indices)]
     bias = fit["offset"]  # The tail of pi_hat must not be added a second time.
+    model = regression_model(model)
     data = model.createData()
     zero = np.zeros(6)
 

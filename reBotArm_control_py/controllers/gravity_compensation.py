@@ -32,11 +32,18 @@ from __future__ import annotations
 
 import time
 from typing import Sequence
+from pathlib import Path
 
 import numpy as np
 
+from ..actuator.rebotarm import FEEDBACK_TIMEOUT_S
 from ..actuator import RebotArm
-from ..dynamics import compute_generalized_gravity
+from ..dynamics import Compensation, MotionDynamics
+from ..kinematics import load_robot_model, pad_q_for_model, get_end_effector_frame_id
+from ..trajectory import MotionLimits
+from ..trajectory.collision import CollisionChecker, RESOLUTION
+from ..trajectory.smooth import Reference, plan_joints
+from .b601 import StopBlend, feedback_bounds, parking_pose, validate_profile
 
 DEFAULT_KP = 2.0
 DEFAULT_KD = 1.0
@@ -49,7 +56,7 @@ class GravityCompensation:
     """MIT 位置闭环 + 重力前馈。
 
     参数与 ``example/9_gravity_compensation.py`` 对齐：``kp=2.0``、``kd=1.0``，
-    力矩直接使用 ``compute_generalized_gravity(q)``，不再额外放大。
+    默认使用当前机型的官方重力模型。可显式指定 Hopcan 文件，仅取重力与偏置。
     """
 
     def __init__(
@@ -65,7 +72,19 @@ class GravityCompensation:
         joint_direction: float | Sequence[float] = DEFAULT_JOINT_DIRECTION,
         hold_kp: float | Sequence[float] | None = None,
         hold_kd: float | Sequence[float] | None = None,
+        identified_urdf: str | Path | None = None,
+        identified_npz: str | Path | None = None,
+        payload_kg: float = 0.,
+        arm_control_mode: str | None = None,
     ) -> None:
+        # This legacy class is MIT-only. New external torque options on a
+        # POS_VEL profile require explicit MIT selection, just like end-pose IK.
+        external = identified_urdf is not None or identified_npz is not None or payload_kg != 0.
+        if (arm_control_mode not in (None, "mit") or
+                (external and rebotarm.arm_control_mode != "mit" and arm_control_mode != "mit")):
+            raise ValueError("GravityCompensation requires MIT. Select arm_control_mode='mit' explicitly")
+        self._files = (identified_urdf, identified_npz)
+        self._compensation = Compensation(payload_kg=payload_kg)
         self.rebotarm = rebotarm
         self._kp = float(kp)
         self._kd = float(kd)
@@ -104,37 +123,41 @@ class GravityCompensation:
             raise RuntimeError("GravityCompensation 已在运行，请先调用 end()")
 
         robot = self.rebotarm
+        if robot.control_loop_active:
+            raise RuntimeError("A control loop is already active")
+        self._resolve_params(robot.arm.num_joints)
         robot.connect()
+        try:
+            self._start_mit(robot)
+        except BaseException:
+            robot.disconnect()
+            raise
 
-        n = robot.arm.num_joints
-        self._resolve_params(n)
-
-        # Read the real pose before changing mode.  This pose, not zero, is
-        # the first MIT target when gravity compensation starts away from home.
-        q_hold = robot.arm.get_positions().copy()
-        tau_hold = self._gravity_comp_torque(q_hold)
-
-        robot.arm.mode_mit()
-        if robot.has_gripper:
-            robot.gripper.mode_mit()
+    def _start_mit(self, robot):
+        before = self._positions(initial=True, before_enable=True)
+        self._gravity_comp_torque(before)
+        if not robot.arm.mode_mit() or (robot.has_gripper and not robot.gripper.mode_mit()):
+            raise RuntimeError("Failed to configure gravity compensation MIT mode")
         robot.disable_all()
-        time.sleep(0.1)
+        time.sleep(.1)
         if self._enabled_joints:
             for name in self._enabled_joints:
-                if name in robot._motor_map:
-                    robot.enable_joint(name)
-            print(
-                f"[安全模式 / Safety mode] 仅使能电机 / Motors enabled: "
-                f"{self._enabled_joints}"
-            )
+                robot.enable_joint(name)
         else:
-            robot.enable_all()
-            print("[使能 / Enabled] 全部电机已使能 / All motors enabled")
-
+            robot.arm.enable(strict=True)
+            if robot.has_gripper:
+                robot.gripper.enable(strict=True)
+        q_hold = self._positions(initial=True)
+        if not self._guard.edge_clear(before * self._joint_direction, q_hold * self._joint_direction):
+            raise RuntimeError("Collision during gravity takeover")
+        self._prime_gripper()
         # Begin at the already-active position-hold gains.  The control
         # loop follows measured position while smoothly reducing these
         # gains to the compliant gravity-compensation values.
         self._transition_q_hold = q_hold.copy()
+        measured = q_hold * self._joint_direction
+        self._start_blend = StopBlend(measured, np.clip(measured, self._guard.low, self._guard.high),
+                                      MotionLimits().arrays())
         self._transition_started_at = None
 
         self._counter = 0
@@ -162,17 +185,17 @@ class GravityCompensation:
 
         # Hold current position with stiff gains + gravity feedforward,
         # matching the web "stop gravity compensation" behaviour.
-        q_hold = robot.arm.get_positions().copy()
-        n = robot.arm.num_joints
-        tau_hold = self._gravity_comp_torque(q_hold)
-        robot.arm.send_mit(
-            q_hold, vel=np.zeros(n),
-            kp=self._hold_kp, kd=self._hold_kd, tau=tau_hold,
-        )
-        if robot.has_gripper:
-            robot.gripper.send_mit(robot.gripper.get_positions())
-
         self._running = False
+        if getattr(robot, "control_loop_error", None) is not None:
+            return
+        try:
+            q_hold = self._positions(initial=True)
+            self._prime_gripper()
+            self._send(q_hold, np.zeros(6), self._hold_kp, self._hold_kd, self._gravity_comp_torque(q_hold))
+        except BaseException:
+            if not robot.temperature_stop_reason:
+                robot.disable_all()
+            raise
 
     def __enter__(self) -> "GravityCompensation":
         return self
@@ -207,12 +230,30 @@ class GravityCompensation:
             ).copy()
         )
 
-        from ..kinematics import load_robot_model
-        from ..kinematics.robot_model import pad_q_for_model
-
-        self._gc_model = load_robot_model()
+        robot = self.rebotarm
+        if (n != 6 or not np.all(np.abs(self._joint_direction) == 1.)
+                or not np.isfinite(self._transition_duration) or self._transition_duration < 0.
+                or not np.isfinite(self._tau_scale).all()):
+            raise ValueError("Invalid gravity configuration")
+        for gain in (self._hold_kp, self._hold_kd, self._compliant_kp, self._compliant_kd):
+            if not np.isfinite(gain).all() or (gain < 0.).any():
+                raise ValueError("Invalid MIT gain")
+        if self._enabled_joints and (not set(self._enabled_joints).issubset(robot.joint_names)
+                                     or len(set(self._enabled_joints)) != len(self._enabled_joints)):
+            raise ValueError("Unknown or repeated enabled joint")
+        self._use_gripper = robot.has_gripper and (not self._enabled_joints or "gripper" in self._enabled_joints)
+        self._gc_model = load_robot_model(robot.urdf_path)
         self._gc_data = self._gc_model.createData()
         self._pad_q_for_model = pad_q_for_model
+        self.dynamics = MotionDynamics(self._gc_model, *self._files, compensation=self._compensation)
+        if list(self._gc_model.names)[1:7] != robot.arm.joint_names:
+            raise ValueError("Gravity model joint order mismatch")
+        tcp = robot.end_effector_frame or self._gc_model.frames[get_end_effector_frame_id(self._gc_model)].name
+        validate_profile(robot.arm, tcp, self.dynamics.variant)
+        self._low, self._high = feedback_bounds(self._gc_model, self.dynamics.variant)
+        self._guard = CollisionChecker(robot.urdf_path)
+        self._first = False
+        self._previous_q = None
 
     @staticmethod
     def _resolve_vector(
@@ -227,15 +268,55 @@ class GravityCompensation:
             raise ValueError(f"{label} must be a scalar or {n} values")
         return arr
 
+    def _positions(self, *, initial=False, before_enable=False):
+        arm = self.rebotarm.arm
+        if initial:
+            q = arm.read_hold_positions(require_enabled=not before_enable, enabled_joints=self._enabled_joints or None)
+        elif self._first:
+            q = self._transition_q_hold.copy()
+        else:
+            q, velocity = arm.read_motion_feedback(max_age=FEEDBACK_TIMEOUT_S, enabled_joints=self._enabled_joints or None)
+            if (np.shape(velocity) != (6,) or not np.isfinite(velocity).all()
+                    or np.any(np.abs(velocity) > self._gc_model.velocityLimit[:6])):
+                raise RuntimeError("Invalid gravity feedback velocity")
+        if q is None or np.shape(q) != (6,) or not np.isfinite(q).all():
+            raise RuntimeError("Missing or invalid gravity feedback")
+        measured = q * self._joint_direction
+        if (measured < self._low).any() or (measured > self._high).any() or self._guard.contact(measured):
+            raise RuntimeError("Gravity feedback outside limits or in collision")
+        if not initial and self._previous_q is not None:
+            delta = measured - self._previous_q
+            if np.linalg.norm(delta) > RESOLUTION and not self._guard.edge_clear(self._previous_q, measured):
+                raise RuntimeError("Unsafe gravity feedback change")
+        self._previous_q = measured.copy()
+        return q
+
+    def _prime_gripper(self):
+        self._first = True
+        if self._use_gripper:
+            self._gripper_hold = self.rebotarm.gripper.read_hold_positions(require_enabled=True)
+
+    def _send(self, q, velocity, kp, kd, tau):
+        robot = self.rebotarm
+        target = np.clip(q * self._joint_direction, self._guard.low, self._guard.high) * self._joint_direction
+        limits = self.dynamics.limits
+        if self._use_gripper and not self._first:
+            self._gripper_hold = robot.gripper.read_motion_feedback(max_age=FEEDBACK_TIMEOUT_S)[0]
+        if self._enabled_joints:
+            # Continue sending frames for feedback from passive axes. Never
+            # apply stiffness, damping or feedforward to those axes.
+            active = np.array([name in self._enabled_joints for name in robot.arm.joint_names])
+            kp, kd, tau = kp * active, kd * active, tau * active
+        robot.arm.send_mit(target, vel=velocity, kp=kp, kd=kd, tau=np.clip(tau, -limits, limits), strict=True)
+        if self._use_gripper:
+            robot.gripper.send_mit(self._gripper_hold, strict=True)
+        self._first = False
+
     def _gravity_comp_torque(self, q: np.ndarray) -> np.ndarray:
-        """Compute scaled, direction-corrected gravity torque (N*m)."""
-        q_for_model = q * self._joint_direction
-        n = len(q)
-        q_model = self._pad_q_for_model(self._gc_model, q_for_model, n)
-        tau_model = compute_generalized_gravity(
-            self._gc_model, q_model, self._gc_data
-        )[:n]
-        return tau_model * self._joint_direction * self._tau_scale
+        """Scale gravity and offsets only. No friction or dynamic torque during teaching."""
+        torque = self.dynamics.gravity(q * self._joint_direction)
+        limits = self.dynamics.limits
+        return np.clip(torque * self._joint_direction * self._tau_scale, -limits, limits)
 
     def _transition_blend(self, elapsed: float) -> float:
         """Smoothstep blend factor in [0, 1] over transition_duration."""
@@ -271,79 +352,82 @@ class GravityCompensation:
         if self._hold_kp is None:
             raise RuntimeError("safe_home() 需先调用 start()")
         robot = self.rebotarm
-        q_hold = robot.arm.get_positions().copy()
-        n = robot.arm.num_joints
-        home = np.zeros(n)
-        kp = self._hold_kp
-        kd = self._hold_kd
+        if self._running or robot.control_loop_active:
+            raise RuntimeError("Call end() before gravity homing")
+        if getattr(robot, "control_loop_error", None) is not None:
+            raise RuntimeError("Cannot home after a control fault")
+        if (not np.isfinite([max_vel, send_freq, settle, timeout]).all() or
+                min(max_vel, send_freq, timeout) <= 0 or settle < 0):
+            raise ValueError("Invalid homing settings")
+        try:
+            self._park(max_vel, send_freq, settle, timeout)
+        except BaseException:
+            if not robot.temperature_stop_reason:
+                robot.disable_all()
+            raise
 
-        # Hold current position briefly to stabilize before moving.
-        tau_hold = self._gravity_comp_torque(q_hold)
-        robot.arm.send_mit(q_hold, vel=np.zeros(n), kp=kp, kd=kd, tau=tau_hold)
-        if robot.has_gripper:
-            robot.gripper.send_mit(robot.gripper.get_positions())
-        time.sleep(0.3)
-
-        q_err = np.abs(home - q_hold)
-        max_err = float(np.max(q_err))
-        if max_err < 0.01:
+    def _park(self, max_vel, send_freq, settle, timeout):
+        q = self._positions(initial=True)
+        start = np.clip(q * self._joint_direction, self._guard.low, self._guard.high)
+        if np.max(np.abs(q)) < .01:
             return
-
-        t_ramp = max_err / max_vel
-        t_total = t_ramp * 2.0
-        dt_send = 1.0 / send_freq
-        num_steps = max(2, int(t_total / dt_send))
-        interval = t_total / num_steps
-
-        deadline = time.monotonic() + timeout
-        print(
-            f"[safe_home] 归零轨迹 / homing trajectory: "
-            f"{num_steps} steps @ {send_freq:.0f} Hz, {t_total:.1f}s"
-        )
-        for i in range(num_steps):
-            if time.monotonic() > deadline:
-                print("[safe_home] 超时 / timeout")
-                break
-            s = (i + 1) / num_steps
-            # Minimum-jerk: q(s) = q0 + Δq * (10s³ - 15s⁴ + 6s⁵)
-            q_traj = q_hold + (home - q_hold) * (
-                10.0 * s ** 3 - 15.0 * s ** 4 + 6.0 * s ** 5
-            )
-            tau_traj = self._gravity_comp_torque(q_traj)
-            robot.arm.send_mit(
-                q_traj, vel=np.zeros(n), kp=kp, kd=kd, tau=tau_traj
-            )
-            if robot.has_gripper:
-                robot.gripper.send_mit(robot.gripper.get_positions())
-            time.sleep(interval)
-
-        # Settle at zero before cutting power.
-        robot.arm.send_mit(home, vel=np.zeros(n), kp=kp, kd=kd, tau=np.zeros(n))
-        time.sleep(settle)
+        home = parking_pose(self.dynamics.variant, .01)
+        if self._enabled_joints:
+            for i, name in enumerate(self.rebotarm.arm.joint_names):
+                if name not in self._enabled_joints:
+                    home[i] = start[i]
+        speed = np.minimum(max_vel, self._gc_model.velocityLimit[:6])
+        path = plan_joints(Reference.rest(start), [home], (self._guard.low, self._guard.high),
+                           MotionLimits(velocity=tuple(speed)).arrays())
+        path.check(self._guard)
+        # Planning can take longer than the stream freshness window. Acquire
+        # the current pose again before sending the first parking packet.
+        self._prime_gripper()
+        started = time.monotonic()
+        stable = None
+        period = 1. / send_freq
+        previous = started
+        phase = 0.
+        while not self.rebotarm.temperature_stop_reason:
+            now = time.monotonic()
+            elapsed = now - started
+            if elapsed >= timeout:
+                raise TimeoutError("Gravity homing timeout")
+            if now - previous > period + FEEDBACK_TIMEOUT_S:
+                raise TimeoutError("Gravity homing cycle timeout")
+            phase += min(now - previous, 1.2 * period)
+            previous = now
+            q = self._positions(initial=self._first)
+            ref = path.sample(phase)
+            error = np.max(np.abs(ref.q - q * self._joint_direction))
+            self._send(ref.q * self._joint_direction, ref.v * self._joint_direction,
+                       self._hold_kp, self._hold_kd, self._gravity_comp_torque(q))
+            if phase >= path.duration and error < .005:
+                if stable is None:
+                    stable = now
+                if now - stable >= settle:
+                    return
+            else:
+                stable = None
+            time.sleep(max(0., period - (time.monotonic() - now)))
 
     def _loop_cb(self, robot: RebotArm, dt: float) -> None:
-        del dt
-        q = robot.arm.get_positions()
-        tau_motor = self._gravity_comp_torque(q)
-        self._last_tau_g = np.asarray(tau_motor, dtype=np.float64)
-
-        n = robot.arm.num_joints
-        tau = self._last_tau_g
-        if tau.shape[0] < n:
-            tau = np.pad(tau, (0, n - tau.shape[0]))
-        elif tau.shape[0] > n:
-            tau = tau[:n]
+        if not np.isfinite(dt) or not 0 < dt <= 1. / robot.rate + FEEDBACK_TIMEOUT_S:
+            raise RuntimeError("Gravity servo cycle timeout")
+        q = self._positions()
+        self._last_tau_g = self._gravity_comp_torque(q)
 
         # Fade from stiff hold gains to compliant gains without a sudden
         # loss of stiffness at gravity-compensation startup.
         transition_started_at = self._transition_started_at
         elapsed = (
-            self._transition_duration
+            0.
             if transition_started_at is None
             else max(0.0, time.perf_counter() - transition_started_at)
         )
         blend = self._transition_blend(elapsed)
         kp = self._hold_kp + blend * (self._compliant_kp - self._hold_kp)
+        kp = self._start_blend.apply(kp, dt)
         kd = self._hold_kd + blend * (self._compliant_kd - self._hold_kd)
         q_hold = self._transition_q_hold
         q_target = (
@@ -354,15 +438,7 @@ class GravityCompensation:
         if blend >= 1.0:
             self._transition_q_hold = None
 
-        robot.arm.send_mit(
-            pos=q_target,
-            vel=np.zeros(n),
-            kp=kp,
-            kd=kd,
-            tau=tau,
-        )
-        if robot.has_gripper:
-            robot.gripper.send_mit(robot.gripper.get_positions())
+        self._send(q_target, np.zeros(6), kp, kd, self._last_tau_g)
 
         self._counter += 1
         if self._log_every > 0 and self._counter % self._log_every == 0:

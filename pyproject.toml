@@ -7,6 +7,7 @@ requires-python = ">=3.10,<3.12"
 dependencies = [
     "meshcat>=0.3.2",
     "pin>=3.9.0",
+    "cmeel-tinyxml2>=11,<12; python_version >= '3.11'",
     "numpy>=1.23.4",
     "pyyaml>=6.0",
     "matplotlib>=3.10.0",
@@ -15,3 +16,36 @@ dependencies = [
 
 [project.optional-dependencies]
 identification = ["scipy>=1.15.3,<1.16"]
+simulation = ["mujoco==3.8.1", "pillow>=10"]
+test = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["reBotArm_control_py"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"config/rebotarm.yaml" = "reBotArm_control_py/_assets/config/rebotarm.yaml"
+"config/rebotarm_rs.yaml" = "reBotArm_control_py/_assets/config/rebotarm_rs.yaml"
+"config/rebotarm_dm.yaml" = "reBotArm_control_py/_assets/config/rebotarm_dm.yaml"
+"urdf" = "reBotArm_control_py/_assets/urdf"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/reBotArm_control_py",
+    "/config/rebotarm*.yaml",
+    "/urdf",
+    "/README*.md",
+    "/docs",
+    "/tests",
+    "/example",
+    "/third_party/hopcan_static",
+    "/tools/sync_b601_models.py",
+    "/tools/evaluate_pose_policy.py",
+    "/tools/verify_hopcan.py",
+    "/tools/assess_b601_motion.py",
+    "/tools/plot_b601_shapes.py",
+    "/uv.lock",
+]

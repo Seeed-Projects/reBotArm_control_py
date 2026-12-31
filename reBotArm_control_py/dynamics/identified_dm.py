@@ -5,8 +5,9 @@ from pathlib import Path
 import numpy as np
 import pinocchio as pin
 
+from .._resources import ASSETS
 
-_ROOT = Path(__file__).resolve().parents[2]
+_ROOT = ASSETS
 DM_PARAMS = _ROOT / "calibration/dm/dm_real_identified_params.npz"
 BUNDLED_DM_PARAMS = _ROOT / "urdf/DM/identified" / DM_PARAMS.name
 DM_REFERENCE = "ReBot_Arm_DM_fixed_gripper.urdf"

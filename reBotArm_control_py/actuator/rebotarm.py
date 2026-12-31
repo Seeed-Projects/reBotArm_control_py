@@ -29,9 +29,10 @@
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -42,9 +43,13 @@ import yaml
 from motorbridge import Controller, Mode, CallError
 
 from .temperature import TemperatureLimits, TemperatureProtection
+from .._resources import ASSETS
 
-_CFG_DIR = Path(__file__).parent.parent.parent / "config"
+_CFG_DIR = ASSETS / "config"
 _GLOBAL_CFG = _CFG_DIR / "rebotarm.yaml"
+
+# The existing initial DM read and hand-guidance reader use a 100 ms deadline.
+FEEDBACK_TIMEOUT_S = .1
 
 
 def _resolve_hw_cfg_path(hw_yaml: str | None = None) -> Path:
@@ -258,8 +263,10 @@ class JointGroup:
         motor_map: Dict[str, any],
         ctrl_map: Dict[str, Controller],
         protection: TemperatureProtection | None = None,
+        writer_cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self._protection = protection
+        self._writer_cancelled = writer_cancelled
         self.name = name
         self._all_joints = all_joints
         self._jn: List[str] = joint_names
@@ -269,6 +276,9 @@ class JointGroup:
         self._mm: Dict[str, any] = motor_map
         self._cm: Dict[str, Controller] = ctrl_map
         self._mode: str = "mit"
+        self._motion_frames: dict[str, tuple[int, float]] = {}
+        self.motion_feedback_age = np.zeros(len(self._jcfgs))
+        self.motion_feedback_velocity = self.motion_feedback_torque = None
         self._mit_kp: np.ndarray = np.array([j.kp for j in self._jcfgs], dtype=np.float64)
         self._mit_kd: np.ndarray = np.array([j.kd for j in self._jcfgs], dtype=np.float64)
         self._pv_vlim: np.ndarray = np.array([j.vlim for j in self._jcfgs], dtype=np.float64)
@@ -289,8 +299,14 @@ class JointGroup:
 
     # ── 使能 / 失能 ────────────────────────────────────────────────────
 
+    @contextmanager
     def _command(self):
-        return self._protection.command() if self._protection else nullcontext()
+        # A callback waiting on the thermal lock must not resume writing
+        # after a stop. Independent commands in a new session are unaffected.
+        with self._protection.command() if self._protection else nullcontext():
+            if self._writer_cancelled is not None and self._writer_cancelled():
+                raise RuntimeError("Stopped control loop")
+            yield
 
     def _enable(self, names, enable):
         with self._command():
@@ -300,6 +316,8 @@ class JointGroup:
 
     def enable(self, *, strict: bool = False) -> None:
         if strict:
+            self._motion_frames.clear()
+            self.motion_feedback_velocity = self.motion_feedback_torque = None
             for jc in self._jcfgs:
                 self._enable([jc.name], self._mm[jc.name].enable)
             return
@@ -333,7 +351,7 @@ class JointGroup:
 
     # ── 模式切换 ────────────────────────────────────────────────────────
 
-    def _write_pv_params(self, jc: JointCfg) -> None:
+    def _write_pv_params(self, jc: JointCfg) -> bool:
         m = self._mm[jc.name]
         try:
             if jc.vendor == "robstride":
@@ -352,6 +370,8 @@ class JointGroup:
             time.sleep(0.02)
         except Exception as e:
             print(f"[{self.name}/pv_params/{jc.name}] {e}")
+            return False
+        return True
 
     def mode_mit(
         self,
@@ -385,7 +405,8 @@ class JointGroup:
         ok = True
         for jc in self._jcfgs:
             with self._command():
-                self._write_pv_params(jc)
+                if not self._write_pv_params(jc):
+                    ok = False
             try:
                 with self._command():
                     self._mm[jc.name].ensure_mode(Mode.POS_VEL, 1000)
@@ -419,6 +440,7 @@ class JointGroup:
         kp: Optional[np.ndarray] = None,
         kd: Optional[np.ndarray] = None,
         tau: Optional[np.ndarray] = None,
+        *, strict: bool = False,
     ) -> None:
         n = self.num_joints
         pos = np.asarray(pos, dtype=np.float64).reshape(-1)
@@ -431,6 +453,10 @@ class JointGroup:
         if kd is None:
             kd = self._mit_kd
 
+        if strict and (any(np.shape(x) != (n,) or not np.isfinite(x).all()
+                           for x in (pos, vel, kp, kd, tau))
+                       or np.any(np.asarray(kp) < 0.) or np.any(np.asarray(kd) < 0.)):
+            raise ValueError(f"{self.name}: invalid MIT packet")
         with self._command():
             for i, jc in enumerate(self._jcfgs):
                 try:
@@ -442,7 +468,8 @@ class JointGroup:
                         float(tau[i]),
                     )
                 except CallError:
-                    pass
+                    if strict:
+                        raise
 
     # ── POS_VEL 发送 ───────────────────────────────────────────────────
 
@@ -450,10 +477,14 @@ class JointGroup:
         self,
         pos: np.ndarray,
         vlim: Optional[np.ndarray] = None,
+        *, strict: bool = False,
     ) -> None:
         pos = np.asarray(pos, dtype=np.float64).reshape(-1)
         if vlim is None:
             vlim = self._pv_vlim
+        if strict and (any(np.shape(x) != (self.num_joints,) or not np.isfinite(x).all()
+                           for x in (pos, vlim)) or np.any(np.asarray(vlim) <= 0.)):
+            raise ValueError(f"{self.name}: invalid POS_VEL packet")
         vlim = np.asarray(vlim, dtype=np.float64).reshape(-1)
         with self._command():
             for i in range(min(len(pos), len(vlim))):
@@ -463,7 +494,8 @@ class JointGroup:
                         float(vlim[i]),
                     )
                 except CallError:
-                    pass
+                    if strict:
+                        raise
 
     # ── VEL 发送 ───────────────────────────────────────────────────────
 
@@ -499,10 +531,9 @@ class JointGroup:
         self._poll_feedback()
 
     def get_positions(self, request_feedback: bool = True) -> np.ndarray:
-        # 始终发送显式请求帧 + 处理接收队列
-        # motorbridge 内部会针对 RS/DM 分别处理
-        self._request_feedback()
-        
+        if request_feedback:
+            self._request_feedback()
+
         out: list[float] = []
         for jc in self._jcfgs:
             m = self._mm[jc.name]
@@ -533,39 +564,122 @@ class JointGroup:
             for jc in self._jcfgs
         ], dtype=np.float64)
 
-    def read_hold_positions(self) -> np.ndarray:
-        """Acquire the first position targets without substituting missing values."""
+    def read_hold_positions(self, *, require_enabled=False, enabled_joints=None) -> np.ndarray:
+        """Read a qualified initial posture. Disabled drives can be checked before enable.
+
+        RobStride's register read supplies the unwrapped mechanical position.
+        A separate status frame confirms drive identity, health and enable state.
+        DM requires a new reply to the position request.
+        """
         positions = []
+        oldest = time.monotonic()
         for jc in self._jcfgs:
             motor = self._mm[jc.name]
-            if jc.vendor == "robstride":
+            rs = jc.vendor == "robstride"
+            expected = (enabled_joints is None or jc.name in enabled_joints) if require_enabled else None
+            if rs:
+                before = None
                 if hasattr(motor, "robstride_get_param_f32_host_id"):
                     pos = motor.robstride_get_param_f32_host_id(0x7019, jc.feedback_id, 30)
                 else:
                     pos = motor.robstride_get_param_f32(0x7019)
             else:
-                snapshot_reader = getattr(motor, "get_state_snapshot", None)
-                before = snapshot_reader() if snapshot_reader else None
+                before = motor.get_state_snapshot()
                 motor.request_feedback()
-                deadline = time.monotonic() + 0.1
-                while True:
-                    self._cm[jc.vendor].poll_feedback_once()
-                    if snapshot_reader:
-                        sample = snapshot_reader()
-                        fresh = sample is not None and (before is None or sample.feedback_sequence > before.feedback_sequence)
-                        state = sample.state if fresh else None
-                    else:
-                        state = motor.get_state()
-                    if state is not None:
-                        pos = state.pos
+            deadline = time.monotonic() + FEEDBACK_TIMEOUT_S
+            while True:
+                self._cm[jc.vendor].poll_feedback_once()
+                sample = motor.get_state_snapshot()
+                if sample is not None and (before is None or sample.feedback_sequence > before.feedback_sequence):
+                    if not 0 <= sample.feedback_age_s <= FEEDBACK_TIMEOUT_S or sample.feedback_sequence < 0:
+                        raise RuntimeError(f"{jc.name}: invalid startup feedback")
+                    snap = sample.state
+                    self._validate_motion_state(jc, snap, motor.get_state(), enabled=None)
+                    if expected is None or (snap.status_code != 0) == expected:
+                        if not rs:
+                            pos = snap.pos
+                        if not np.isfinite(pos):
+                            raise RuntimeError(f"{jc.name}: invalid initial position")
+                        oldest = min(oldest, time.monotonic() - sample.feedback_age_s)
+                        positions.append(pos)
                         break
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(f"{jc.name} 缺少启动位置反馈")
-                    time.sleep(.001)
-            if not np.isfinite(pos):
-                raise RuntimeError(f"{jc.name} 启动位置无效")
-            positions.append(pos)
+                    # A disabled reply may still be in flight after enabling.
+                    # An unexpectedly enabled passive axis is always an error.
+                    if not expected:
+                        raise RuntimeError(f"{jc.name}: unexpectedly enabled joint")
+                    if not rs:
+                        before = sample
+                        motor.request_feedback()
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"{jc.name}: missing startup position or enable acknowledgement")
+                time.sleep(.001)
+        if require_enabled and time.monotonic() - oldest > FEEDBACK_TIMEOUT_S:
+            raise RuntimeError("Startup feedback expired during acquisition")
         return np.asarray(positions, dtype=np.float64)
+
+    @staticmethod
+    def _validate_motion_state(jc, snap, state, enabled):
+        if snap is None or state is None:
+            raise RuntimeError(f"{jc.name}: missing drive state")
+        rs = jc.vendor == "robstride"
+        ids = (((snap.arbitration_id >> 8) & 0xff, snap.arbitration_id & 0xff) if rs
+               else (snap.can_id, snap.arbitration_id))
+        if ids != (jc.motor_id, jc.feedback_id):
+            raise RuntimeError(f"{jc.name}: feedback ID mismatch")
+        running = 2 if rs else 1
+        valid = (0, running) if enabled is None else (running if enabled else 0,)
+        if (getattr(state, "fault_code", 0) or getattr(snap, "fault_code", 0)
+                or snap.status_code not in valid or (rs and (snap.arbitration_id >> 16) & 0x3f)):
+            raise RuntimeError(f"{jc.name}: drive fault or unexpected enable state")
+        if not all(map(math.isfinite, (snap.pos, snap.vel, snap.torq, snap.t_mos, 0. if rs else snap.t_rotor))):
+            raise RuntimeError(f"{jc.name}: non-finite feedback")
+
+    def read_motion_feedback(self, max_age: float, *, enabled_joints=None) -> tuple[np.ndarray, np.ndarray]:
+        """Read one coherent streamed sample per drive. Never substitute zero.
+
+        A repeated sequence retains the timestamp of the original frame even
+        if a bridge reports its age as zero again. No blocking register reads.
+        """
+        if not np.isfinite(max_age) or max_age <= 0.:
+            raise ValueError("Expected a positive feedback age limit")
+        for vendor in {jc.vendor for jc in self._jcfgs}:
+            self._cm[vendor].poll_feedback_once()
+        positions, velocities, torques, times = [], [], [], []
+        for jc in self._jcfgs:
+            motor = self._mm[jc.name]
+            sample = motor.get_state_snapshot()
+            state = motor.get_state()  # Snapshot may omit the decoded fault bits.
+            now = time.monotonic()
+            if (sample is None or sample.state is None or state is None
+                    or not 0 <= sample.feedback_age_s <= max_age):
+                raise RuntimeError(f"{jc.name}: missing or stale feedback")
+            sequence = sample.feedback_sequence
+            if not isinstance(sequence, (int, np.integer)) or sequence < 0:
+                raise RuntimeError(f"{jc.name}: invalid feedback sequence")
+            stamp = now - sample.feedback_age_s
+            last = self._motion_frames.get(jc.name)
+            if last is not None:
+                if sequence < last[0]:
+                    raise RuntimeError(f"{jc.name}: feedback sequence went backwards")
+                if sequence == last[0]:
+                    stamp = min(last[1], stamp)
+                if now - stamp > max_age:
+                    raise RuntimeError(f"{jc.name}: repeated stale feedback")
+            times.append(stamp)
+            snap = sample.state
+            self._validate_motion_state(jc, snap, state, enabled_joints is None or jc.name in enabled_joints)
+            self._motion_frames[jc.name] = sequence, stamp
+            positions.append(snap.pos)
+            velocities.append(snap.vel)
+            torques.append(snap.torq)
+        self.motion_feedback_age = time.monotonic() - np.asarray(times)
+        if np.any(self.motion_feedback_age > max_age):
+            raise RuntimeError("Feedback expired during acquisition")
+        # Retain the same validated frames for optional telemetry. A logger
+        # must not poll the bus again or race the control loop for feedback.
+        self.motion_feedback_velocity = np.asarray(velocities)
+        self.motion_feedback_torque = np.asarray(torques)
+        return np.asarray(positions), self.motion_feedback_velocity
 
     def get_feedback_positions(self) -> np.ndarray | None:
         """Read group positions without synthesizing values for missing feedback."""
@@ -610,13 +724,14 @@ class RebotArm:
         arm.add_group("custom", ["joint1", "joint2"])
     """
 
-    def __init__(self, hw_yaml: str | None = None) -> None:
+    def __init__(self, hw_yaml: str | None = None, *, rate: float | None = None) -> None:
+        """Read configuration only. An optional loop rate applies to this instance."""
         self._hw_yaml = _resolve_hw_cfg_path(hw_yaml).name
         cfg = load_cfg(hw_yaml)
 
         self._name: str = cfg["name"]
         self._channel: str = cfg["channel"]
-        self._rate: float = cfg["rate"]
+        self._rate: float = cfg["rate"] if rate is None else float(rate)
         self._all_joints: List[JointCfg] = cfg["joints"]
         self._groups_def: dict = cfg["groups"]
         self._arm_control_mode: str = cfg.get("arm_control_mode", "posvel")
@@ -630,6 +745,7 @@ class RebotArm:
         self._running = False
         self._ctrl_thread: Optional[threading.Thread] = None
         self._ctrl_fn: Optional[Callable] = None
+        self.control_loop_error: Exception | None = None
         self._ctrl_rate: float = self._rate
         self._connected: bool = False
 
@@ -646,6 +762,9 @@ class RebotArm:
             return
         try:
             self._setup_motors()
+            for group in self._groups.values():
+                if isinstance(group, JointGroup):
+                    group._motion_frames.clear()
             if self._protection:
                 self._protection.start()
             self._connected = True
@@ -691,6 +810,9 @@ class RebotArm:
 
             self._motor_map[jc.name] = mot
 
+    def _writer_cancelled(self):
+        return not self._running and self._ctrl_thread is threading.current_thread()
+
     def _build_groups(self) -> None:
         for gname, gdef in self._groups_def.items():
             joints_def = gdef.get("joints", [])
@@ -701,6 +823,7 @@ class RebotArm:
                 motor_map=self._motor_map,
                 ctrl_map=self._ctrl_map,
                 protection=self._protection,
+                writer_cancelled=self._writer_cancelled,
             )
             self._groups[gname] = g
         if "gripper" not in self._groups:
@@ -769,6 +892,7 @@ class RebotArm:
             motor_map=self._motor_map,
             ctrl_map=self._ctrl_map,
             protection=self._protection,
+            writer_cancelled=self._writer_cancelled,
         )
         self._groups[name] = g
         return g
@@ -778,6 +902,8 @@ class RebotArm:
     def enable_joint(self, name: str) -> None:
         motor = self._motor_map[name]
         with self._protection.command() if self._protection else nullcontext():
+            if self._writer_cancelled():
+                raise RuntimeError("Stopped control loop")
             if self._protection:
                 self._protection.before_enable([name])
             motor.enable()
@@ -880,7 +1006,13 @@ class RebotArm:
         self._connected = False
 
     def estop(self) -> None:
-        self.disable_all()
+        # Stop scheduling commands before asking the drives to disarm.
+        # Do not wait for the servo thread before issuing the stop.
+        self._running = False
+        try:
+            self.disable_all()
+        finally:
+            self.stop_control_loop()
 
     def reconnect(
         self,
@@ -903,8 +1035,11 @@ class RebotArm:
         with self._protection.command() if self._protection else nullcontext():
             if self.control_loop_active:
                 raise RuntimeError("控制循环已在运行，请先调用 stop_control_loop()")
-            self._running = True
             self._ctrl_rate = rate if rate is not None else self._rate
+            if not np.isfinite(self._ctrl_rate) or self._ctrl_rate <= 0:
+                raise ValueError("Control rate must be finite and positive")
+            self.control_loop_error = None
+            self._running = True
             self._ctrl_fn = control_fn
             self._ctrl_thread = threading.Thread(
                 target=self._control_loop_impl,
@@ -914,18 +1049,28 @@ class RebotArm:
             self._ctrl_thread.start()
 
     def _control_loop_impl(self) -> None:
-        dt = 1.0 / self._ctrl_rate
+        """Use monotonic deadlines. Skip missed slots instead of sending bursts."""
+        period = 1. / self._ctrl_rate
+        deadline = time.perf_counter()
+        last = deadline - period
         while self._running:
-            t0 = time.perf_counter()
+            now = time.perf_counter()
             try:
-                self._ctrl_fn(self, dt)
-            except Exception:
-                if self._running:
+                self._ctrl_fn(self, now - last)
+            except Exception as exc:
+                if self._running and not self.temperature_stop_reason:
+                    self.control_loop_error = exc
+                    self._running = False
+                    self.disable_all()
                     raise
-            elapsed = time.perf_counter() - t0
-            sleep_time = dt - elapsed
-            if sleep_time > 0:
-                time.sleep(sleep_time)
+                break
+            last = now
+            deadline += period
+            now = time.perf_counter()
+            if deadline <= now:
+                deadline += (int((now - deadline) / period) + 1) * period
+            if self._running:
+                time.sleep(max(0., deadline - time.perf_counter()))
 
     def stop_control_loop(self) -> None:
         self._running = False
