@@ -13,7 +13,7 @@ from .._resources import ASSETS
 
 from .hopcan_rs import bind_fused_rs_model, embedded_gravity
 from .identified_rs import DEFAULT_RS_IDENTIFICATION, bind_identified_rs_model
-from .static_rs import bind_rs_gravity
+from .static_rs import bind_rs_gravity, step_gravity
 from .legacy_rs import calibrated_model
 
 TAG = "rebot_identification"
@@ -45,7 +45,7 @@ def _vector(name, text, size):
     return result
 
 
-def encode_rs_urdf(standard, model, fit, *, fused):
+def encode_rs_urdf(standard, model, fit, *, fused, source_notice=None):
     """Append round-trip precision numeric XML, with no paths to the source data."""
     root = ET.parse(standard).getroot()
     root.set("name", "ReBot_Arm_RS_identified")
@@ -54,19 +54,24 @@ def encode_rs_urdf(standard, model, fit, *, fused):
         limit = root.find(f"joint[@name='joint{i + 1}']/limit")
         limit.set("lower", str(float(model.lowerPositionLimit[i])))
         limit.set("upper", str(float(model.upperPositionLimit[i])))
+    current = step_gravity(fit["static_idx_g" if fused else "idx_g"], fit)
     if not fused:
         fit = dict(static_idx_g=fit["idx_g"], static_pi_g=fit["pi_hat"][:len(fit["idx_g"])],
                    static_offset=fit["offset"], static_has_offset=fit["has_offset"], armature=model.armature)
     ext = ET.SubElement(root, TAG, version="1", model="rs", joints=JOINTS,
                         kind="fused" if fused else "static",
                         static_has_offset=str(bool(fit["static_has_offset"])).lower())
+    if current:
+        ext.set("static_frame", "step")
     for name, size in _fields(fused).items():
         text = " ".join(map(str, fit[name].tolist()))
         _vector(name, text, size)
         ET.SubElement(ext, name).text = text
     ext.set("sha256", _checksum(root))
-    license_text = TEMPLATE.with_name("LICENSE").read_text(encoding="utf-8")
-    root.insert(0, ET.Comment("\nRS model template from rebot-dynamics-id.\n" + license_text + "\n"))
+    if source_notice is None:
+        source_notice = ("RS model template from rebot-dynamics-id.\n"
+                         + TEMPLATE.with_name("LICENSE").read_text(encoding="utf-8"))
+    root.insert(0, ET.Comment("\n" + source_notice + "\n"))
     ET.indent(root)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
 
@@ -102,6 +107,8 @@ def decode_rs_urdf(control_model, raw):
             raise ValueError("RS 扩展 URDF 参数缺失或重复")
         fit = {key: _vector(key, ext.findtext(key), count) for key, count in fields.items()}
         fit["static_has_offset"] = np.array(ext.get("static_has_offset") == "true")
+        if "static_frame" in ext.attrib:
+            fit["static_frame"] = np.array(ext.get("static_frame"))
         source = calibrated_model(xml)
         model = bind_identified_rs_model(control_model, source, np.zeros(6) if fused else fit["armature"])
         if fused:

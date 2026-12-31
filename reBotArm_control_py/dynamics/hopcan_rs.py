@@ -31,13 +31,16 @@ def load_fused_rs_model(model, path):
 def embedded_gravity(fit):
     """Validate the gravity component shared by Hopcan and extended URDF files."""
     idx = _numeric(fit, "static_idx_g", 10, "iu")
-    step_gravity(idx)
+    current = step_gravity(idx, fit)
     offset = _numeric(fit, "static_offset", 6)
     flag = fit["static_has_offset"].tolist()
     if not isinstance(flag, bool) or (not flag and np.any(offset)):
         raise ValueError("融合参数中的静态偏置标志不一致")
-    return dict(joint_names=np.array([f"joint{i}" for i in range(1, 7)]),
-                idx_g=idx, pi_hat=_numeric(fit, "static_pi_g", 10), offset=offset)
+    static = dict(joint_names=np.array([f"joint{i}" for i in range(1, 7)]),
+                  idx_g=idx, pi_hat=_numeric(fit, "static_pi_g", 10), offset=offset)
+    if current:
+        static["static_frame"] = np.array("step")
+    return static
 
 
 def bind_fused_rs_model(model, fit):
@@ -89,6 +92,6 @@ def bind_fused_rs_export(model, fit):
         return True
 
     current = matches(model)
-    if not current and (step_gravity(fit["static_idx_g"]) or not matches(regression_model(model))):
+    if not current and ("static_frame" in static or not matches(regression_model(model))):
         raise ValueError("动力学基参数与物理惯量或 RS 关节模型不匹配")
     return model, bind_rs_gravity(model, static), current

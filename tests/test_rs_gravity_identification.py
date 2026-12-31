@@ -5,11 +5,14 @@ import sys
 from unittest.mock import Mock
 
 import numpy as np
+import pinocchio as pin
 import pytest
 
+from example import rs_hopcan
 from reBotArm_control_py.dynamics.static_rs import (
-    STATIC_RS_FITS, load_custom_rs_gravity, load_rs_static_gravity,
+    RS_BASES, STATIC_RS_FITS, load_custom_rs_gravity, load_rs_static_gravity,
 )
+from reBotArm_control_py.dynamics.rs_urdf import load_rs_urdf
 
 cal = importlib.import_module("example.13_rs_gravity_identification")
 BUILTIN = cal.ROOT / "urdf/RS/identified"
@@ -26,12 +29,12 @@ def pair(row, gravity):
                      for s in (-1, 1)])
 
 
-def test_static_approaches_and_routes_including_retries_are_mesh_clear():
+def test_hopcan_static_approaches_and_return_are_mesh_clear():
     import yaml
     from reBotArm_control_py.trajectory.collision import CollisionChecker
 
     # Mirror the shipped RS collector's two 0.10 rad approaches and its
-    # 0.06 rad approach margin, including historical waypoints (pose_id 0).
+    # 0.06 rad approach margin.
     config = yaml.safe_load((cal.UPSTREAM/"config/rebotRS.yaml").read_text())["joints"][:6]
     low = np.array([j["posmin"] for j in config]) + .06
     high = np.array([j["posmax"] for j in config]) - .06
@@ -54,27 +57,65 @@ def test_static_approaches_and_routes_including_retries_are_mesh_clear():
 
 def test_targets_and_hopcan_fit(tmp_path, model):
     routes = cal.read_routes()
-    targets = {}
-    assert len(routes) == 12
-    for rows in routes.values():
-        for k, row in enumerate(rows):
-            assert int(row["order"]) == k
-            pid = int(row["pose_id"])
-            if pid:
-                assert targets.setdefault(pid, row)["source_index"] == row["source_index"]
-    assert set(targets) == set(range(1, 122))
-    gravity = load_rs_static_gravity(model, "static-121")
+    assert list(routes) == ["base1"]
+    rows = routes["base1"]
+    assert [int(r["order"]) for r in rows] == list(range(100))
+    assert [int(r["pose_id"]) for r in rows] == list(range(1, 101))
+    targets = {int(r["pose_id"]): r for r in rows}
+    assert set(targets) == cal.TARGETS
+    assert len({tuple(float(r[k]) for k in cal.PLAN_HEADER[2:]) for r in rows}) == 100
+    # Synthesize measurements from the actual fixed-gripper CAD, independently
+    # of the SDK's legacy 121-pose calibration and the export template.
+    nominal = pin.buildModelFromUrdf(str(cal.UPSTREAM / rs_hopcan.RS_URDF))
+    data = nominal.createData()
+
+    def gravity(q):
+        return pin.computeGeneralizedGravity(nominal, data, q).copy()
+
     inputs = np.array([pair(targets[k], gravity) for k in sorted(targets)])
     output = tmp_path / "own.npz"
     cal.fit(inputs, tmp_path, output, model)
     assert output.with_suffix(".urdf").is_file()
     custom, _ = load_custom_rs_gravity(model, output)
+    native = cal.load_robot_model(cal.load_cfg("rebotarm_rs.yaml")["urdf_path"])
+    restored, from_xml, kind, _ = load_rs_urdf(native, output.with_suffix(".urdf"))
+    assert kind == "static"
+    np.testing.assert_array_equal(restored.armature, np.zeros(6))
     for q in inputs[:, 0, 1:7]:
         np.testing.assert_allclose(custom(q), gravity(q), atol=1e-7)
+        np.testing.assert_allclose(from_xml(q), gravity(q), atol=1e-7)
     assert (tmp_path / "comparison.csv").is_file()
 
 
-def test_resume_replays_missing_batch_only(monkeypatch, tmp_path, model):
+@pytest.mark.parametrize("indices", sorted(RS_BASES))
+def test_step_fit_recognized_even_with_legacy_qr_pivots(tmp_path, model, indices):
+    import xml.etree.ElementTree as ET
+
+    nominal = pin.buildModelFromUrdf(str(cal.UPSTREAM / rs_hopcan.RS_URDF))
+    index = np.array(indices[::-1])
+    cad = np.concatenate([body.toDynamicParameters()[:4] for body in nominal.inertias[1:]])
+    weights = np.linspace(.01, .02, 10)
+    bias = np.array([0., 0., 1., 1., 0., 0.])
+    path = tmp_path / "step.npz"
+    np.savez(path, joint_names=cal.JOINTS, data_source="hardware_static", param_mode="base",
+             idx_f=np.array([], dtype=int), idx_g=index, has_offset=True, offset=bias,
+             pi_true_b=np.r_[cad[index], np.zeros(6)], pi_hat=np.r_[weights, bias])
+    urdf = path.with_suffix(".urdf")
+    cal.publish(model, path, urdf, cal.ENV)
+    root = ET.parse(urdf)
+    assert root.find("rebot_identification").get("static_frame") == "step"
+    assert not root.findall(".//mesh")
+    native = cal.load_robot_model(cal.load_cfg("rebotarm_rs.yaml")["urdf_path"])
+    _, from_xml, _, _ = load_rs_urdf(native, urdf)
+    from_npz, _ = load_custom_rs_gravity(model, path)
+    q = np.array([.1, .8, 1.1, -.4, .3, -.2])
+    y = pin.computeJointTorqueRegressor(nominal, nominal.createData(), q, np.zeros(6), np.zeros(6))
+    expected = y[:, 10 * (index // 4) + index % 4] @ weights + bias
+    for gravity in (from_xml, from_npz):
+        np.testing.assert_allclose(gravity(q), expected, atol=1e-12, rtol=0)
+
+
+def test_missing_pair_stops_after_one_pass_and_resume_finishes(monkeypatch, tmp_path, model):
     routes = cal.read_routes()
     gravity = load_rs_static_gravity(model, "static-121")
     attempts = []
@@ -86,7 +127,7 @@ def test_resume_replays_missing_batch_only(monkeypatch, tmp_path, model):
         attempts.append(rows[0]["route"])
         events, pairs = [], []
         for k, row in enumerate(rows):
-            if int(row["pose_id"]) == skipped and attempts.count("base1") <= 4:
+            if int(row["pose_id"]) == skipped and len(attempts) == 1:
                 events.append(f"k={k:03} dir=-1 目标未稳定，跳过整对")
             else:
                 events.append(f"k={k:03} 成对写入")
@@ -99,11 +140,10 @@ def test_resume_replays_missing_batch_only(monkeypatch, tmp_path, model):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     prompt = Mock(return_value="START")
     monkeypatch.setattr("builtins.input", prompt)
-    with pytest.raises(RuntimeError, match="连续 3 轮无新增"):
+    with pytest.raises(RuntimeError, match="缺少姿态"):
         cal.collect("fake", tmp_path, routes, False)
-    assert attempts.count("base1") == 4
-    assert attempts[-3:] == ["base1"] * 3
-    assert cal.read_pairs(tmp_path / "merged.csv").shape == (120, 2, 19)
+    assert attempts == ["base1"]
+    assert cal.read_pairs(tmp_path / "merged.csv").shape == (99, 2, 19)
     prompt.assert_called_once()
     assert (tmp_path / "missing.txt").read_text() == str(skipped)
     attempts_before = len(attempts)
@@ -113,37 +153,18 @@ def test_resume_replays_missing_batch_only(monkeypatch, tmp_path, model):
     assert prompt.call_count == 2
     assert attempts[attempts_before:] == ["base1"]
     assert (tmp_path / "missing.txt").read_text() == ""
-    assert result.shape == (121, 2, 19)
-    np.testing.assert_array_equal(result[:, 0, 0], 2 * np.arange(1, 122) - 1)
+    assert result.shape == (100, 2, 19)
+    np.testing.assert_array_equal(result[:, 0, 0], 2 * np.arange(1, 101) - 1)
     np.testing.assert_array_equal(cal.collect("fake", tmp_path, routes, True), result)
     assert prompt.call_count == 2
 
 
-def test_stall_counter_resets_after_progress_and_counts_rounds_not_batches(tmp_path, monkeypatch):
-    # Two routes, both with missed targets. Progress after two empty rounds
-    # must allow another two empty rounds before the final success.
-    zero = dict.fromkeys(cal.PLAN_HEADER[2:], "0")
-    routes = {"a": [dict(zero, pose_id="1")], "b": [dict(zero, pose_id="2")]}
-    monkeypatch.setattr(cal, "TARGETS", {1, 2})
-    attempts = []
-
-    def simulate(channel, folder, rows):
-        pid = int(rows[0]["pose_id"])
-        attempts.append(pid)
-        assert len(attempts) <= 9
-        success = attempts.count(pid) == (3 if pid == 1 else 6)
-        event = "成对写入" if success else "dir=-1 目标未稳定，跳过整对"
-        (folder / "collector.log").write_text(f"k=000 {event}\n[采集] 完成 {int(success)} 个位姿\nfinish\n")
-        cal.save_pairs(folder / "raw.csv", [pair(rows[0], lambda q: q)] if success else [])
-
-    prompt = Mock(return_value="START")
-    monkeypatch.setattr(cal, "run_collector", simulate)
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr("builtins.input", prompt)
-    result = cal.collect("fake", tmp_path, routes, False)
-    assert attempts == [1, 2, 1, 2, 1, 2, 2, 2, 2]
-    assert result.shape == (2, 2, 19)
-    prompt.assert_called_once()
+def test_legacy_session_never_starts_new_route(tmp_path, monkeypatch):
+    old = "aa72da38df271a8805f22b0bfe25bf46139f95fccb53afdf71147922801c001e"
+    (tmp_path / "session.txt").write_text(old + " fake")
+    monkeypatch.setattr(cal, "run_collector", lambda *_: pytest.fail("started a second plan"))
+    with pytest.raises(ValueError, match="路线"):
+        cal.collect("fake", tmp_path, cal.read_routes(), True, auto_real=True)
 
 
 def test_preview_and_pause_never_connect(tmp_path, monkeypatch):
@@ -200,20 +221,17 @@ def test_postcheck_failure_saves_pairs_but_never_launches_next_batch(tmp_path, m
     assert checked.call_count == 2 and not list(tmp_path.glob("*/complete"))
     folder = next(tmp_path.glob("*_base1"))
     assert (folder / "samples_only.json").is_file()
-    assert cal.read_pairs(tmp_path / "merged.csv").shape == (94, 2, 19)
-    assert (tmp_path / "missing.txt").read_text().split() == list(map(str, range(95, 122)))
+    assert cal.read_pairs(tmp_path / "merged.csv").shape == (100, 2, 19)
+    assert (tmp_path / "missing.txt").read_text() == ""
 
     monkeypatch.setattr(sys, "argv", ["13", "--channel", "fake", "--resume", str(tmp_path), "--dry-run"])
     assert cal.main() == 0
     assert checked.call_count == 2
-    # A new session request must perform the existing disabled check before
-    # any launch, even if data-only recovery found a complete earlier batch.
-    checked.side_effect = [cal.RestCheckFailed("仍未复位")]
-    with pytest.raises(cal.RestCheckFailed, match="仍未复位"):
-        cal.collect("fake", tmp_path, routes, True)
+    # A completed 100-pair static stage never asks for another physical batch.
+    restored = cal.collect("fake", tmp_path, routes, True)
+    assert restored.shape == (100, 2, 19)
     start.assert_called_once()
-    assert checked.call_count == 3 and len(list(tmp_path.glob("*_base1"))) == 1
-    assert len(list(tmp_path.glob("*_base5"))) == 1
+    assert checked.call_count == 2 and len(list(tmp_path.glob("*_base1"))) == 1
     changed = cal.read_pairs(folder / "raw.csv")
     changed[1, 0, 7] += .01  # same number and order of pairs, different torque
     cal.save_pairs(folder / "raw.csv", changed)
@@ -349,7 +367,7 @@ def test_measured_approach_uses_six_axes_and_stops_before_collision(monkeypatch,
     guard.edge_clear.return_value = False
     monkeypatch.setattr(collision, "CollisionChecker", lambda path: guard)
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("launched after collision"))
-    rows = cal.read_routes()["fold1"]
+    rows = cal.read_routes()["base1"]
     with pytest.raises(RuntimeError, match="模型碰撞"):
         cal.run_collector("mock", tmp_path, rows)
     start, end = guard.edge_clear.call_args.args
@@ -358,8 +376,8 @@ def test_measured_approach_uses_six_axes_and_stops_before_collision(monkeypatch,
     bus.close.assert_called_once()
 
 
-def test_last_reported_start_is_clear_for_fold_and_dynamic(monkeypatch):
-    for entry in (np.zeros(6), np.array([float(cal.read_routes()["fold1"][0]["q_" + j])
+def test_last_reported_start_is_clear_for_static_and_dynamic(monkeypatch):
+    for entry in (np.zeros(6), np.array([float(cal.read_routes()["base1"][0]["q_" + j])
                                         for j in cal.JOINTS]) + .10):
         disabled_feedback(monkeypatch, 5.0099, 39., arm=[-2.44, -.18, .2, .02, .7, -.09])
         assert cal.check_disabled("mock", entry=entry) == 39.
@@ -464,8 +482,8 @@ def test_collector_arguments_and_postcheck_on_failure(tmp_path, monkeypatch):
     assert calls == ["fake", "fake"]
     cmd = launch.call_args.args[0]
     assert cmd[1] == "src/rebot_arm_collect_data.py"
-    assert cmd[cmd.index("--max-poses") + 1] == "0"
-    assert cmd[cmd.index("--vmax") + 1] == "0.30"
+    assert "--max-poses" not in cmd and "--vmax" not in cmd
+    assert (tmp_path / "plan.csv").read_bytes() == cal.PLAN.read_bytes()
     assert len((tmp_path / "plan.csv").read_text().splitlines()) == 101
 
 

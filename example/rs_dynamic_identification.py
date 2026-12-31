@@ -9,25 +9,23 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from example.rs_hopcan import REVISION, RS_CONFIG, SHARED_FILES, verified_bytes
 from example.rs_training_plan import FOLD_PAIRS, PLAN_DIGESTS, fit_inputs, inspect_fold, write_plan
 from example.rs_urdf_export import publish
-from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, load_fused_rs_model
+from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, bind_fused_rs_model
 from reBotArm_control_py.dynamics.static_rs import (
-    STATIC_RS_FITS, load_custom_rs_gravity, read_rs_fit,
+    STATIC_RS_FITS, load_custom_rs_gravity, read_rs_fit, step_gravity,
 )
 
 DYNAMIC_DIR = "Dynamic-Parameter-Identification"
 HOPCAN_DIR = Path.home() / "hopcan-b601" / DYNAMIC_DIR
-COLLECTOR_CONFIG = Path(__file__).resolve().parents[1] / "third_party/hopcan_static/config/rebotRS.yaml"
-CONFIG_SHA256 = "b84b5d01ddcdd0f041b0629b39c0e8e91b50cbcea81a0f89e34b8e7dc45fbb1f"
 # Pin the executable sources, robot configuration and exact excitation paths.
 FILES = {
+    **SHARED_FILES,
     "src/export_identified_urdf.py": "9a6d7b450edae2171221dd85f3e6853e6a8671951cceb4d915a4ec1f2c66d3fe",
     "src/collect_hardware_dynamic.py": "b309c92d630b20232f6a173e94c0760524b540c8fbbb6cc46fabd006353ac6a6",
     "src/identify_dynamics.py": "66d80ca9b986543f85c5c1c14f05dd2e6bc3e8df329d8d54b4cd8a56b616a977",
     "src/rebotArm_handle.py": "351c675f4a5f7972215cb613effee0b05b2c90ed0d5f7c98b0667d583f95342a",
-    "reBot-B601-RS_fixend/urdf/ReBot_Arm_RS_sim.urdf":
-        "aa8956b07cabd7755e4fd02c26baa0345ad073012c1c76068bc4893ae3a91563",
     **{f"result/generate_traj/rs_{split}_traj.csv": digest for split, digest in PLAN_DIGESTS.items()},
 }
 SPLITS = ("train", "val")
@@ -47,23 +45,15 @@ def dynamic_directory(path):
 
 
 def verify_sources(source, *, collector_dir=None):
-    # Hopcan resolves config relative to rebotArm_handle.py. Isolate the two
-    # verified scripts with the same MIT gains used by the original example.
-    config = COLLECTOR_CONFIG.read_bytes()
-    if sha256(config).hexdigest() != CONFIG_SHA256:
-        raise ValueError("案例 13 的 RS 采集配置校验失败")
-    if collector_dir is not None:
-        (collector_dir / "config").mkdir()
-        (collector_dir / "src").mkdir()
-        (collector_dir / "config/rebotRS.yaml").write_bytes(config)
+    # Keep Hopcan's own config next to its two scripts. The driver resolves
+    # config/rebotRS.yaml relative to the snapshot, not the process cwd.
+    inputs = (RS_CONFIG, "src/collect_hardware_dynamic.py", "src/rebotArm_handle.py")
     for name, expected in FILES.items():
-        path = source / name
-        raw = path.read_bytes() if path.is_file() else b""
-        if sha256(raw).hexdigest() != expected:
-            raise ValueError(f"文件缺失或 SHA-256 校验失败 · {path}。请核对 hopcan/Parameter-Identification "
-                             "的 main 分支和 --hopcan-dir 路径，参见 README_zh.md 示例 13。")
-        if collector_dir is not None and name in ("src/collect_hardware_dynamic.py", "src/rebotArm_handle.py"):
-            (collector_dir / name).write_bytes(raw)
+        raw = verified_bytes(source / name, expected)
+        if collector_dir is not None and name in inputs:
+            target = collector_dir / name
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(raw)
 
 
 def collector(args, split, output, trajectory):
@@ -84,7 +74,8 @@ def preview(args, model, env):
     print("轨迹预览只核对指令，实机跟踪偏差可能改变部件间隙。", flush=True)
     with TemporaryDirectory(prefix="rs-preview-") as tmp:
         verify_sources(args.hopcan_dir, collector_dir=Path(tmp))
-        print(f"Hopcan · {args.hopcan_dir} · SHA-256 校验通过 · 使用案例 13 原有 RS 采集增益", flush=True)
+        print(f"Hopcan {REVISION[:7]} · {args.hopcan_dir} · SHA-256 校验通过 · "
+              f"动态采集增益 {args.hopcan_dir / RS_CONFIG}", flush=True)
         for split in SPLITS:
             trajectory = Path(tmp) / f"rs_{split}_traj.csv"
             plan = write_plan(args.hopcan_dir, split, trajectory)
@@ -233,11 +224,19 @@ def fit_dynamic(args, model, gravity, records, folder, output, env):
             or not np.isfinite(report["val_metrics"]["overall"]["rmse_nm"])):
         raise ValueError("动力学数据充分性、正定性或验证集检查未通过，请查看会话报告")
     result = folder / FUSED_NAME
-    _, _, digest = load_fused_rs_model(model, result)
     static, _ = read_rs_fit(gravity)
-    fused, _ = read_rs_fit(result)
+    fused, digest = read_rs_fit(result)
     for field, value in (("idx_g", static["idx_g"]), ("pi_g", static["pi_hat"][:len(static["idx_g"])]),
                          ("offset", static["offset"]), ("has_offset", static["has_offset"])):
         if not np.array_equal(fused["static_" + field], value):
             raise ValueError("融合文件未保留选定的静力学重力参数")
+    # The upstream two-stage NPZ omits pi_true_b. Preserve its original file
+    # and tag the SDK copy when the pivot set alone would imply legacy frames.
+    if step_gravity(static["idx_g"], static) and not step_gravity(fused["static_idx_g"]):
+        fused["static_frame"] = np.array("step")
+        result = folder / "rs_fused_step.npz"
+        with result.open("xb") as stream:
+            np.savez(stream, **fused)
+        digest = _digest(result)
+    bind_fused_rs_model(model, fused)
     publish(model, result, output, env, hopcan=args.hopcan_dir, expected_digest=digest)

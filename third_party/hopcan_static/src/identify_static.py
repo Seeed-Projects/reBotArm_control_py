@@ -1,4 +1,5 @@
 import argparse
+import shutil
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from param_id.regressor import build_static_Y, gravity_params_from_model
 from param_id.robot_model import build_model
 
 ROOT = Path(__file__).resolve().parent.parent
+DYNAMIC_ROOT = ROOT.parent / "Dynamic-Parameter-Identification"
 
 MODELS = {
     "dm": {
@@ -86,6 +88,25 @@ def _save_plot(t, tau, tau_hat, resid, outlier_mask, method, out_dir,
     fig.savefig(fig_path, dpi=140)
     plt.close(fig)
     print(f"[静态辨识] 已保存图 -> {fig_path}")
+    return fig_path
+
+
+def _sync_real_results_to_dynamic(model_name: str, out_dir: Path, files: list[Path]) -> None:
+    """将实机静态辨识结果同步一份到动力学参数辨识目录，方便两阶段辨识直接读取。"""
+    if not DYNAMIC_ROOT.is_dir():
+        return
+    dyn_real_dir = DYNAMIC_ROOT / "result" / "static_id" / f"id_{model_name}" / "real"
+    if dyn_real_dir.resolve() == out_dir.resolve():
+        return
+    dyn_real_dir.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for src in files:
+        if src is not None and src.is_file():
+            dst = dyn_real_dir / src.name
+            shutil.copy2(src, dst)
+            copied.append(dst.name)
+    if copied:
+        print(f"[静态辨识] 已同步实机结果到动力学目录 -> {dyn_real_dir} ({', '.join(copied)})")
 
 
 def main():
@@ -291,8 +312,8 @@ def main():
     # 保存
     prefix = f"{args.model}_"
     out_dir.mkdir(parents=True, exist_ok=True)
-    _save_plot(t, tau, tau_hat.reshape(-1, nv), resid, outlier_mask,
-               args.method, out_dir, names=names, prefix=prefix)
+    fig_path = _save_plot(t, tau, tau_hat.reshape(-1, nv), resid, outlier_mask,
+                          args.method, out_dir, names=names, prefix=prefix)
 
     npz_path = out_dir / f"{prefix}static_{args.method}.npz"
     np.savez(
@@ -313,6 +334,8 @@ def main():
         data_source=np.array(ds["traj_type"]),
     )
     print(f"[静态辨识] 已保存 -> {npz_path}")
+    if not is_sim:
+        _sync_real_results_to_dynamic(args.model, out_dir, [npz_path, fig_path])
 
 
 if __name__ == "__main__":

@@ -29,17 +29,36 @@ def _builtin(variant):
     return raw
 
 
-# The legacy 121-pose fit and the pinned unified repository's RS example
-# have different QR pivots. Keep the allowlist narrow for unlabelled files.
+# With the STEP wrist's exact quarter turns, the gravity columns for
+# (link4 hy, link5 hz) and (link5 hx, link6 hz) are interchangeable.
+# Hopcan uses pivoted QR, so a new recording can pick either member.
 LEGACY_COLUMNS = (5, 6, 9, 10, 13, 14, 17, 18, 21, 22)
-STEP_COLUMNS = (5, 6, 9, 10, 13, 18, 19, 21, 22, 23)
+RS_BASES = {tuple(sorted((5, 6, 9, 10, 13, a, b, 18, 21, 22)))
+            for a in (14, 19) for b in (17, 23)}
 
 
-def step_gravity(indices):
+def step_gravity(indices, fit=None):
+    """Resolve static frames independently of the dynamic model revision."""
     columns = tuple(sorted(indices.tolist()))
-    if columns not in (LEGACY_COLUMNS, STEP_COLUMNS):
+    if columns not in RS_BASES:
         raise ValueError("RS 重力回归列不匹配")
-    return columns == STEP_COLUMNS
+    if fit is not None and "static_frame" in fit:
+        if fit["static_frame"].tolist() != "step":
+            raise ValueError("RS 静态辨识坐标系无效")
+        return True
+    if columns != LEGACY_COLUMNS:
+        return True
+    if fit is not None and "pi_true_b" in fit:
+        # A raw static NPZ includes the unfitted CAD first moments. Use them
+        # to disambiguate an identical set of pivots before validating the fit.
+        return not np.allclose(fit["pi_true_b"][:10][np.argsort(indices)],
+                               _legacy_nominal(), atol=1e-10, rtol=1e-7)
+    return False  # Historical fused files and XML have no CAD metadata.
+
+
+def _legacy_nominal():
+    with np.load(BytesIO(_builtin("static-121")), allow_pickle=False) as reference:
+        return reference["pi_true_b"][:10][np.argsort(reference["idx_g"])]
 
 
 def _bind(model, fit):
@@ -50,7 +69,7 @@ def _bind(model, fit):
     columns = 10 * (indices // 4) + indices % 4
     weights = fit["pi_hat"][:len(indices)]
     bias = fit["offset"]  # The tail of pi_hat must not be added a second time.
-    if not step_gravity(indices):
+    if not step_gravity(indices, fit):
         model = regression_model(model)
     data = model.createData()
     zero = np.zeros(6)
@@ -75,7 +94,15 @@ def _validate_custom(fit):
     indices = fit["idx_g"]
     if indices.dtype.kind not in "iu" or indices.shape != (10,):
         raise ValueError("RS 重力基列必须完整、唯一并匹配六轴模型")
-    if step_gravity(indices):
+    has_offset = fit["has_offset"].tolist()
+    if not isinstance(has_offset, bool):
+        raise ValueError("偏置标志无效")
+    n = len(indices) + (6 if has_offset else 0)
+    for key, size in (("pi_hat", n), ("pi_true_b", n), ("offset", 6)):
+        values = fit[key]
+        if values.shape != (size,) or values.dtype.kind != "f" or not np.isfinite(values).all():
+            raise ValueError(f"{key} 长度、类型或数值无效")
+    if step_gravity(indices, fit):
         # Use the SDK's nominal closed-gripper CAD for the new fit, never
         # the calibrated inertia model passed to the runtime gravity function.
         from ..actuator import load_cfg
@@ -85,16 +112,7 @@ def _validate_custom(fit):
         closed = pin.buildReducedModel(native, [7, 8], pin.neutral(native))
         nominal = np.concatenate([link.toDynamicParameters()[:4] for link in closed.inertias[1:]])[np.sort(indices)]
     else:
-        with np.load(BytesIO(_builtin("static-121")), allow_pickle=False) as reference:
-            nominal = reference["pi_true_b"][:10][np.argsort(reference["idx_g"])]
-    has_offset = fit["has_offset"].tolist()
-    if not isinstance(has_offset, bool):
-        raise ValueError("偏置标志无效")
-    n = len(indices) + (6 if has_offset else 0)
-    for key, size in (("pi_hat", n), ("pi_true_b", n), ("offset", 6)):
-        values = fit[key]
-        if values.shape != (size,) or values.dtype.kind != "f" or not np.isfinite(values).all():
-            raise ValueError(f"{key} 长度、类型或数值无效")
+        nominal = _legacy_nominal()
     if not np.allclose(fit["pi_true_b"][:10][np.argsort(indices)], nominal, atol=1e-10, rtol=1e-7):
         raise ValueError("固定夹爪 RS 辨识模型不匹配，请检查是否误用了 DM 参数")
     if not np.array_equal(fit["offset"], fit["pi_hat"][len(indices):] if has_offset else np.zeros(6)):

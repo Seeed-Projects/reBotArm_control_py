@@ -12,6 +12,7 @@ import pinocchio as pin
 import pytest
 
 from example import rs_dynamic_identification as dyn
+from example import rs_hopcan
 from example import rs_training_plan as route
 from reBotArm_control_py.dynamics.hopcan_rs import FUSED_NAME, load_fused_rs_model
 from reBotArm_control_py.dynamics.static_rs import load_rs_static_gravity
@@ -63,6 +64,17 @@ def test_fused_dynamics_keep_static_gravity_and_replace_inertia(tmp_path, payloa
         cmd = [sys.executable, str(cal.ROOT / "example" / script), "--params", str(tmp_path / FUSED_NAME), "--dry-run"]
         assert "fused-" in subprocess.check_output(cmd, text=True)
         assert subprocess.run(cmd + ["--gravity-npz", str(BUILTIN)], capture_output=True).returncode == 2
+
+
+def test_fused_step_frame_overrides_legacy_pivot_inference(tmp_path, payload, model):
+    path = tmp_path / FUSED_NAME
+    np.savez(path, **payload, static_frame="step")
+    _, gravity, _ = load_fused_rs_model(model, path)
+    q = np.array([.2, .6, 1.1, -.4, .2, -.2])
+    reg = pin.computeJointTorqueRegressor(model, model.createData(), q, np.zeros(6), np.zeros(6))
+    idx = payload["static_idx_g"]
+    expected = reg[:, 10 * (idx // 4) + idx % 4] @ payload["static_pi_g"] + payload["static_offset"]
+    np.testing.assert_allclose(gravity(q), expected, atol=1e-12, rtol=0)
 
 
 @pytest.mark.parametrize("key,value", [
@@ -168,7 +180,7 @@ def test_one_command_auto_all_stops_at_export_and_never_prompts(tmp_path, monkey
         accepted.update({i: np.zeros((2, 19)) for i in cal.TARGETS})
 
     def fit(pairs, folder, dest, model):
-        assert len(pairs) == 121
+        assert len(pairs) == 100
         dest.write_bytes(BUILTIN.read_bytes())
 
     def plan(source, split, path):
@@ -232,6 +244,30 @@ def pinned_hopcan():
     return dyn.HOPCAN_DIR
 
 
+def test_bundled_static_stage_is_the_same_unified_checkout(pinned_hopcan):
+    upstream = pinned_hopcan.parent / "Static-Parameter-Identification"
+    if not upstream.is_dir():
+        pytest.skip("Only the dynamic subdirectory is installed")
+    assert cal.PLAN.read_bytes() == (upstream / "results/hardware_rs/rs_hw_static_plan.csv").read_bytes()
+    for path in (cal.UPSTREAM / "src").rglob("*.py"):
+        assert path.read_bytes() == (upstream / path.relative_to(cal.UPSTREAM)).read_bytes()
+    for name in rs_hopcan.SHARED_FILES:
+        assert (cal.UPSTREAM / name).read_bytes() == (upstream / name).read_bytes()
+        assert (cal.UPSTREAM / name).read_bytes() == (pinned_hopcan / name).read_bytes()
+
+
+def test_dynamic_collector_uses_selected_checkout_config(tmp_path, pinned_hopcan):
+    import shutil
+
+    for name in dyn.FILES:
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(pinned_hopcan / name, target)
+    (tmp_path / rs_hopcan.RS_CONFIG).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="rebotRS.yaml"):
+        dyn.verify_sources(tmp_path)
+
+
 def test_preview_and_collector_use_same_plan_and_keep_validation(tmp_path, model, pinned_hopcan, monkeypatch, capsys):
     pytest.importorskip("scipy.signal")
     args = SimpleNamespace(hopcan_dir=pinned_hopcan, channel="fake", speed=1., fit_dynamic=None)
@@ -247,8 +283,7 @@ def test_preview_and_collector_use_same_plan_and_keep_validation(tmp_path, model
         return split, np.loadtxt(path, delimiter=",", skiprows=1)
 
     def check_workspace(directory):
-        assert (directory / "config/rebotRS.yaml").read_bytes() == dyn.COLLECTOR_CONFIG.read_bytes()
-        for name in ("src/rebotArm_handle.py", "src/collect_hardware_dynamic.py"):
+        for name in (rs_hopcan.RS_CONFIG, "src/rebotArm_handle.py", "src/collect_hardware_dynamic.py"):
             assert (directory / name).read_bytes() == (pinned_hopcan / name).read_bytes()
 
     def preview(cmd, **kwargs):
@@ -455,7 +490,12 @@ def test_unified_hopcan_reference_exports(tmp_path, model, pinned_hopcan):
     for source in (static, fused):
         target = tmp_path / source.with_suffix(".urdf").name
         cal.publish(model, source, target, cal.ENV, hopcan=pinned_hopcan if source == fused else None)
-        origin = ET.parse(target).find("joint[@name='joint1']/origin")
+        xml = ET.parse(target)
+        assert not xml.findall(".//mesh")
+        assert xml.find("rebot_identification").get("static_frame") == "step"
+        base = "link[@name='base_link']/inertial/mass"
+        assert xml.find(base).attrib == ET.parse(pinned_hopcan / rs_hopcan.RS_URDF).find(base).attrib
+        origin = xml.find("joint[@name='joint1']/origin")
         np.testing.assert_allclose(np.fromstring(origin.get("xyz"), sep=" "), [0, 0, .075])
         _, gravity, _, _ = load_rs_urdf(native, target)
         np.testing.assert_allclose(gravity(q), expected, atol=1e-12, rtol=0)
