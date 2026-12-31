@@ -18,8 +18,12 @@ def damping_torque_from_twist(jacobian, twist, gains, torque_limit):
     return _bounded_joint_torque(jacobian.T @ -(gains * twist), torque_limit)
 
 
-def effective_mass_damping(model, data, q, jacobian, stiffness, ratio, gain_caps):
-    """Directional damping about the tool origin, with non-arm joints locked."""
+def effective_mass_damping(model, data, q, jacobian, stiffness, ratio, gain_caps, *, z_mobility=None):
+    """Directional damping with non-arm joints locked.
+
+    Optionally fill a three-element output with the Z row of J_xyz M⁻¹ J_xyzᵀ.
+    It maps a base-frame force to the vertical acceleration it induces at this pose.
+    """
     n = jacobian.shape[1]
     mass = pin.crba(model, data, q)[:n, :n]
     # CRBA supplies the upper triangle. Each squared column norm below is
@@ -32,6 +36,9 @@ def effective_mass_damping(model, data, q, jacobian, stiffness, ratio, gain_caps
     mobility = np.linalg.norm(projected, axis=0)
     if not np.all(np.isfinite(mobility)):
         raise ValueError("末端等效质量计算异常")
+    if z_mobility is not None:
+        # Reuse the same Cholesky solve, including its off-diagonal products.
+        z_mobility[:] = projected[:, 2] @ projected[:, :3]
     # norm = 1 / sqrt(m_eff). At zero mobility use the cap for a sprung
     # axis, and zero for an axis with no spring.
     gains = np.where(stiffness > 0., gain_caps, 0.)
@@ -56,7 +63,8 @@ def cartesian_pose_error(current, reference):
 
 
 def impedance_torque_from_error(jacobian, error, twist, stiffness, damping, torque_limit, *,
-                                joint_torque=None, prioritize_orientation=False):
+                                joint_torque=None, prioritize_orientation=False, priority_z_damping=0.):
+    """Map the total wrench once. Optional priority only affects saturated tasks."""
     wrench = stiffness * error - damping * twist
     if not np.all(np.isfinite(wrench)):
         raise RuntimeError("Non-finite Cartesian impedance wrench")
@@ -69,6 +77,12 @@ def impedance_torque_from_error(jacobian, error, twist, stiffness, damping, torq
         # Retain a bounded part of the rotational correction. Move from that
         # allocation toward the full request until the first joint hits its cap.
         anchor = _bounded_joint_torque(jacobian[3:].T @ wrench[3:], .5 * torque_limit)
+        if priority_z_damping > 0. and twist[2] * wrench[2] < 0.:
+            # The Z damper is already in the total wrench. Reserve only its
+            # share of net braking, never an opposing spring or a second force.
+            brake = min(priority_z_damping, damping[2]) * abs(twist[2])
+            force = np.clip(wrench[2], -brake, brake)
+            anchor += _bounded_joint_torque(jacobian[2] * force, .25 * torque_limit)
         remaining = tau - anchor
         scale = np.max(np.abs(remaining) / (torque_limit - np.sign(remaining) * anchor))
         return anchor + remaining / scale

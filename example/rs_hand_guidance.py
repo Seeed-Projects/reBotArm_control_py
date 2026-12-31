@@ -22,7 +22,9 @@ from motorbridge import CallError, Controller, Mode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from example import b601_exit, b601_interactive
-from example.rs_guidance_stream import FEEDBACK_HZ, ImpedanceLog, RSGuideStream
+from example.rs_guidance_stream import (
+    FEEDBACK_HZ, JOINT_DAMPING, RS_COUNT_RAD, ImpedanceLog, RSGuideCompensation, RSGuideStream,
+)
 from reBotArm_control_py.impedance_panel import PanelText, Tuning, TuningError, open_panel
 from reBotArm_control_py.actuator import load_cfg
 from reBotArm_control_py.actuator.temperature import TemperatureProtection
@@ -77,11 +79,8 @@ MAX_UI_TORQUE_LIMIT = 1.50
 DM12_BENCH_TORQUE_LIMIT = 5.0  # Only for active impedance on an isolated fixture.
 DEFAULT_STIFFNESS = (45., 45., 45., 2., 2., 2.)
 JOINT_STIFFNESS = 2.0  # N·m/rad, per arm joint
-JOINT_DAMPING = 0.08  # N·m·s/rad
 JOINT2_BRAKE_RANGE = np.deg2rad(12.)
 BOUNDARY_DAMPING = .4  # N·m·s/rad
-# One RS position count (2π / 16384), rounded up for float32 status frames.
-RS_COUNT_RAD = np.deg2rad(.022)
 
 
 class GuidanceMotor:
@@ -750,7 +749,7 @@ def support_limit(args):
 
 
 def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_log=None, panel=None,
-               *, gravity_fn=None, trace=None):
+               *, gravity_fn=None, trace=None, compensation=None):
     """Gravity plus tool damping or impedance and optional joint damping."""
     data = model.createData()
     timeout_ms = 30 if args.stiffness is not None else 15
@@ -777,6 +776,8 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
     joint_reference = None
     joint_enabled = args.joint_impedance
     joint_weight = float(joint_enabled)
+    rebound = compensation.rebound if compensation is not None else None
+    z_mobility = np.zeros(3) if rebound is not None else None
     label = "阻尼"
     damping_mode = args.damping_mode
     tuning = initial_tuning(args)
@@ -974,6 +975,13 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
             current = tool_pose(model, data, frame_id, q_model)
             error = cartesian_pose_error(current, reference)
         brake_delta = 0.
+        spring = None
+        estimate = None
+        if rs_guiding and compensation is not None:
+            if enabled:
+                estimate = compensation.estimate(frame, time.monotonic(), dt, outside)
+            else:
+                compensation.off()
         active_gains = tuning.gains
         cycle_limit = support_limit(args) if supporting else args.torque_limit
         if supporting and not rs_guiding:
@@ -983,18 +991,39 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
         elif reference is None:
             task_torque = damping_torque_from_twist(jac, twist, active_gains, args.torque_limit)
         else:
-            joint_torque = None
             joint_weight += np.clip(float(joint_enabled) - joint_weight, -dt, dt)
-            if joint_reference is not None and joint_weight > 0.:
-                joint_torque = joint_weight * (tuning.joint_k * (joint_reference - q) - tuning.joint_d * qd)
+            joint_error = joint_reference - q
             if damping_mode == "mass":
                 try:
                     active_gains = effective_mass_damping(model, data, q_model, jac, tuning.stiffness,
-                                                          tuning.ratio, 2. * tuning.gains)
+                                                          tuning.ratio, 2. * tuning.gains, z_mobility=z_mobility)
                 except ValueError as exc:
                     raise HomeRequested(f"等效质量阻尼不可用：{exc}") from exc
-            task_torque = impedance_torque_from_error(jac, error, twist, tuning.stiffness, active_gains, args.torque_limit,
-                                                     joint_torque=joint_torque, prioritize_orientation=True)
+            if rebound is not None:
+                active_gains = rebound.update(tuning, active_gains, error, twist, joint_error, qd,
+                                              joint_weight, mass=damping_mode == "mass", estimate=estimate,
+                                              z_mobility=z_mobility)
+            joint_spring = joint_torque = None
+            if joint_weight > 0.:
+                # Use the same elastic torque for impedance and for deciding
+                # whether friction should assist the return.
+                joint_spring = joint_weight * tuning.joint_k * joint_error
+                joint_damping = joint_weight * tuning.joint_d
+                if rebound is not None:
+                    joint_spring += rebound.trim
+                    joint_damping = joint_damping + rebound.joint_d
+                joint_torque = joint_spring - joint_damping * qd
+            task_torque = impedance_torque_from_error(
+                jac, error, twist, tuning.stiffness, active_gains, args.torque_limit,
+                joint_torque=joint_torque, prioritize_orientation=True,
+                priority_z_damping=rebound.diagonal_d if rebound is not None else 0.)
+            if compensation is not None and compensation.return_friction:
+                spring = jac.T @ (tuning.stiffness * error)
+                if joint_spring is not None:
+                    spring += joint_spring
+        if estimate is not None:
+            compensation.apply(estimate, task_torque, cycle_limit, spring=spring)
+        if enabled and reference is not None and (rs_guiding or not supporting):
             before_brake = task_torque[1]
             task_torque[1] = away_from_zero * brake_near_joint2_lower_limit(
                 away_from_zero * before_brake, away_from_zero * q[1], away_from_zero * qd[1], support_limit(args))
@@ -1042,6 +1071,9 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
                 try:
                     panel.publish(state=state, boundary_axes=boundary_axes,
                                   resume_damping=resume_damping,
+                                  cogging=compensation is not None and compensation.cogging,
+                                  return_friction=compensation is not None and compensation.return_friction,
+                                  return_joint_d_peak=float(rebound.joint_d.max()) if rebound is not None else None,
                                   base_damping=any(args.base_kd), mode=damping_mode, mm=position_mm, deg=angle_deg, speed=speed, spin=spin,
                                   torque=peak_torque, limited=bool(at_limit), values=tuning.fields(),
                                   active_d=applied_d.tolist(), ack=ack, message=message.zh, message_en=message.en,
@@ -1053,6 +1085,9 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
         if impedance_log is not None:
             elevation = tool_elevation_deg(current)
             ref_elevation = tool_elevation_deg(reference)
+            extra = (*compensation.ripple, *compensation.friction) if compensation is not None else ()
+            if rebound is not None:
+                extra += rebound.csv_values()
             try:
                 impedance_log.writerow((stamp - started, int(enabled), position_mm, angle_deg,
                                         speed, spin, peak_torque, cycle_limit, int(at_limit),
@@ -1062,7 +1097,7 @@ def hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_
                                         tuning.joint_k * applied_weight,
                                         tuning.joint_d * applied_weight, *tuning.gains,
                                         tau[2], measured, j3.feedback_age_s, j3.feedback_sequence,
-                                        ",".join(position_check.rechecked), args.gravity_model))
+                                        ",".join(position_check.rechecked), args.gravity_model, *extra))
             except OSError as error:
                 raise HomeRequested(f"阻抗日志写入失败：{error}") from error
             if enabled:
@@ -1296,7 +1331,7 @@ def unload_at_home(model, data, motors, joints, home_start, q, stamp, *, gravity
     terminal_notice("零位卸力完成，准备失能。", flush=True)
 
 
-def run(args, cfg, model, frame_id, joints, output, *, gravity_fn=None):
+def run(args, cfg, model, frame_id, joints, output, *, gravity_fn=None, compensation=None):
     # Keep the live limit for boundary support and homing local to this session.
     args = copy(args)
     bench = getattr(args, "isolated_bench", False)
@@ -1341,6 +1376,10 @@ def run(args, cfg, model, frame_id, joints, output, *, gravity_fn=None):
             if args.stiffness is not None and not args.preflight:
                 log_file = cleanup.enter_context(output.open("x", newline="", encoding="utf-8"))
                 impedance_log = csv.writer(log_file)
+                extra_fields = (tuple(f"{term}_{j.name}_nm" for term in ("ripple", "friction") for j in joints)
+                                if compensation is not None else ())
+                if compensation is not None and compensation.rebound is not None:
+                    extra_fields += compensation.rebound.CSV_FIELDS
                 impedance_log.writerow(("time_s", "impedance_on", "position_error_mm", "orientation_error_deg",
                                         "speed_m_s", "spin_rad_s", "peak_task_nm", "torque_limit_nm", "at_limit",
                                         "error_x_m", "error_y_m", "error_z_m", "error_rx_rad", "error_ry_rad",
@@ -1354,7 +1393,7 @@ def run(args, cfg, model, frame_id, joints, output, *, gravity_fn=None):
                                         "damping_ratio", "joint_stiffness", "joint_damping",
                                         *(f"fixed_gain_{a}" for a in ("x", "y", "z", "rx", "ry", "rz")),
                                         "command_joint3_nm", "feedback_joint3_nm", "feedback_joint3_age_s",
-                                        "feedback_joint3_sequence", "position_recheck_joints", "gravity_model"))
+                                        "feedback_joint3_sequence", "position_recheck_joints", "gravity_model", *extra_fields))
                 if not dm:
                     # ExitStack disables the motors and closes the bus before
                     # joining the disk writer, then closes the CSV file.
@@ -1438,7 +1477,7 @@ def run(args, cfg, model, frame_id, joints, output, *, gravity_fn=None):
                     raise KeyboardInterrupt
                 phase = "隔离台架" if bench else "手动拖动"
                 hand_guide(args, model, frame_id, motors, joints, initial_sample, impedance_log, panel,
-                           gravity_fn=gravity_fn, trace=trace)
+                           gravity_fn=gravity_fn, trace=trace, compensation=compensation)
             except HomeRequested as error:
                 home_phase = f"{phase}（{error}）→ 回零"
                 terminal_notice(f"{error}。结束{phase}。", flush=True)
@@ -1469,6 +1508,8 @@ def run(args, cfg, model, frame_id, joints, output, *, gravity_fn=None):
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 report.update(phase=phase, outcome=outcome)
+                if compensation is not None:
+                    report["guidance_compensation"] = compensation.report()
                 if rs_stream is not None:
                     report["stream"] = rs_stream.report()
                     drag = report["stream"]["phases"].get("drag")
@@ -1510,7 +1551,8 @@ def run(args, cfg, model, frame_id, joints, output, *, gravity_fn=None):
 
 
 def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness=JOINT_STIFFNESS,
-         joint_damping=JOINT_DAMPING, default_impedance_limit=DEFAULT_IMPEDANCE_TORQUE_LIMIT, **defaults):
+         joint_damping=JOINT_DAMPING, default_impedance_limit=DEFAULT_IMPEDANCE_TORQUE_LIMIT,
+         tuned_impedance=False, **defaults):
     dm = hardware == "dm"
     dm12 = dm and defaults.get("impedance", False)
     label = hardware.upper()
@@ -1639,6 +1681,7 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
     args.mit_profile_sha256 = args.urdf_sha256 = None
     profile_path = None
     gravity_fn = None
+    compensation = None
     try:
         if dm:
             export = cfg["urdf_path"]
@@ -1657,10 +1700,11 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
                 if profile_path is None:
                     model, gravity_fn, kind, digest = load_rs_urdf(model, export)
                 else:
-                    # Use the model bytes, inertia and independent gravity fit
-                    # seen by example 9, without tracking feedforward.
+                    # Use one verified pair for gravity, holding and ON-mode compensation.
                     dynamics = MotionDynamics(model, identified_urdf=export)
                     profile, args.mit_profile_sha256 = MITProfile.read(profile_path, dynamics, joints, GUIDED_RATE_HZ)
+                    compensation = RSGuideCompensation(dynamics, profile,
+                                                       tuned_impedance=tuned_impedance and args.impedance)
                     joints = [replace(j, kp=kp, kd=min(kd, MOTORS[j.model].wire_kd))
                               for j, kp, kd in zip(joints, profile.kp, profile.kd)]
                     model, gravity_fn = dynamics.model, dynamics.gravity
@@ -1693,6 +1737,18 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
         source = (f"{profile_path} · {args.mit_profile_sha256[:12]}"
                   if profile_path is not None else "硬件配置")
         print(f"启动保持及回零 MIT 参数 · {source}")
+        if compensation is not None:
+            ripple = "启用" if compensation.cogging else "关闭"
+            friction = "启用" if compensation.return_friction else "关闭"
+            print(f"手拖 ON · 齿槽补偿{ripple} · 回弹摩擦补偿{friction} · OFF 和回零时关闭")
+            if compensation.rebound is not None:
+                j3, j4 = compensation.rebound.trim_peak
+                if args.damping_mode == "mass":
+                    print("mass 模式 · 斜向回弹按水平与垂直方向的耦合加强制动 · "
+                          "关节弹簧开启时按 J3、J4 各自角差调节回拉和低速阻尼")
+                print(f"关节弹簧开启时附加回拉峰值 J3 {j3:.3f}、J4 {j4:.3f} N·m")
+        else:
+            print("未选配套 MIT 参数，手拖齿槽与摩擦补偿关闭")
         print(f"回零 Kp {[j.kp for j in joints]} · Kd {[j.kd for j in joints]}")
         print(f"RS 流式反馈 · MIT 发送目标 {GUIDED_RATE_HZ:g} Hz · 反馈、重力与笛卡尔力矩更新目标 {FEEDBACK_HZ:g} Hz")
         print("六轴回零至 0°，实测均在 ±1° 内后失能。")
@@ -1704,7 +1760,7 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
     elif gravity_fn is None:
         print("重力前馈 · dynamics · 动力学模型重力项")
     elif args.urdf is not None:
-        print(f"重力前馈 · {args.gravity_model} · 使用扩展 URDF 内嵌重力及偏置配置 · 摩擦前馈关闭")
+        print(f"重力前馈 · {args.gravity_model} · 使用扩展 URDF 内嵌重力及偏置配置")
     elif args.params is not None:
         print(f"重力前馈 · {args.gravity_model} · Hopcan 内嵌静态重力 · 动态惯量用于等效质量阻尼 · 摩擦前馈关闭")
     elif args.gravity_npz is not None:
@@ -1764,7 +1820,7 @@ def main(*, description=__doc__, hardware="rs", base_kd=BASE_KD, joint_stiffness
         if args.impedance:
             output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        run(args, cfg, model, frame_id, joints, output, gravity_fn=gravity_fn)
+        run(args, cfg, model, frame_id, joints, output, gravity_fn=gravity_fn, compensation=compensation)
     except KeyboardInterrupt:
         terminal_notice("测试已中断。", file=sys.stderr)
         return 130

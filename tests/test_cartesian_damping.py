@@ -113,13 +113,50 @@ def test_directional_effective_mass_handles_coupling_and_singular_tool_axes():
     jac[2] = 0.
     stiffness = np.array([45., 45., 45., 0., 2., 2.])
     caps = np.array([50., 16., 16., 1., 1., 1.])
+    z_row = np.full(3, np.nan)
     with patch.object(pin, "crba", return_value=np.triu(mass)):
-        gains = effective_mass_damping(None, None, None, jac, stiffness, .7, caps)
+        gains = effective_mass_damping(None, None, None, jac, stiffness, .7, caps, z_mobility=z_row)
+    np.testing.assert_array_equal(z_row, 0.)
     mobility = np.diag(jac @ np.linalg.inv(mass[:6, :6]) @ jac.T)
     expected = caps.copy()
     moving = mobility > 0
     expected[moving] = np.minimum(caps[moving], 1.4 * np.sqrt(stiffness[moving] / mobility[moving]))
     np.testing.assert_allclose(gains, expected)
+
+
+def test_vertical_mobility_uses_the_same_locked_finger_inertia_and_signed_cross_terms():
+    from reBotArm_control_py.controllers.cartesian_damping import effective_mass_damping
+
+    mass = np.diag(np.arange(1., 9.))
+    mass[0, 2] = mass[2, 0] = .4
+    mass[1, 6] = mass[6, 1] = .8
+    jac = np.eye(6)
+    jac[2, 1] = .6
+    z_row = np.empty(3)
+    with patch.object(pin, "crba", return_value=np.triu(mass)) as inertia:
+        effective_mass_damping(None, None, None, jac, np.ones(6), .8, np.ones(6), z_mobility=z_row)
+    inertia.assert_called_once()
+    expected = jac[:3] @ np.linalg.solve(mass[:6, :6], jac[:3].T)
+    np.testing.assert_allclose(z_row, expected[2])
+    assert z_row[0] < 0. < z_row[1]
+
+
+def test_saturated_impedance_preserves_net_z_braking_without_counting_it_twice():
+    from reBotArm_control_py.controllers.cartesian_damping import impedance_torque_from_error
+
+    def command(x, z, priority):
+        error = np.array([x, 0., z, 0., .2, 0.])
+        twist = np.array([0., 0., .4, 0., 0., 0.])
+        return impedance_torque_from_error(np.eye(6), error, twist, np.ones(6), np.ones(6), 1.,
+                                           prioritize_orientation=True, priority_z_damping=priority)
+
+    np.testing.assert_allclose(command(.5, 0., 1.), command(.5, 0., 0.))
+    np.testing.assert_allclose(command(4., 0., 0.), [1., 0., -.10, 0., .2, 0.])
+    # A quarter of the budget remains dedicated to braking. The remaining
+    # -.15 shares the same 1/4 scale as the large horizontal request.
+    np.testing.assert_allclose(command(4., 0., 1.), [1., 0., -.2875, 0., .2, 0.])
+    np.testing.assert_allclose(command(4., .3, 1.), [1., 0., -.10, 0., .2, 0.])
+    np.testing.assert_allclose(command(4., .8, 1.), command(4., .8, 0.))
 
 
 def test_orientation_allocation_only_changes_saturated_commands():
